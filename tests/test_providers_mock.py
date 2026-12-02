@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 
 from services.stt.mock_provider import MockSTTProvider
@@ -10,17 +11,14 @@ from services.tts.mock_provider import MockTTSProvider
 
 
 def test_phase1_modules_have_zero_pyside6_imports() -> None:
-    import core
-    import core.lang_detect
-    import core.models
-    import core.overlay_state
-    import services.stt.base
-    import services.stt.mock_provider
-    import services.tts.base
-    import services.tts.mock_provider
-
-    assert core is not None
-    assert "PySide6" not in sys.modules
+    code = (
+        "import sys, core, core.lang_detect, core.models, core.overlay_state, "
+        "core.settings, services.stt.base, services.stt.mock_provider, "
+        "services.tts.base, services.tts.mock_provider; "
+        "assert 'PySide6' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_mock_tts_provider_lifecycle() -> None:

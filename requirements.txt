@@ -4,4 +4,5 @@ lingua-language-detector>=2.0
 faster-whisper>=1.0
 sounddevice>=0.4.6
 numpy>=1.26
+deep-translator>=1.11
 pytest>=8.0

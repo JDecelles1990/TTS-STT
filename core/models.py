@@ -84,3 +84,13 @@ class OverlaySnapshot:
     stt_loading: bool
     tts_paused: bool
     has_stashed_text: bool
+    status_notice: str = ""
+
+    @property
+    def pill_badge(self) -> str:
+        """Text shown inside the top-left language/status pill."""
+        if self.status_notice:
+            return self.status_notice
+        if self.stt_loading:
+            return "Loading voice model…"
+        return self.language_badge_text

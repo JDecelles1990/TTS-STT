@@ -61,10 +61,26 @@ class OverlayController:
         detect_lang: Callable[[str], DetectedLanguage] = detect_language,
         idle_timeout_ms: int = 5000,
         replace_on_paste: bool = True,
+        initial_speed: float = 1.0,
+        initial_language_mode: LanguageMode | str = LanguageMode.AUTO,
         timer_driver: TimerDriver | None = None,
     ) -> None:
         if idle_timeout_ms <= 0:
             raise ValueError("idle_timeout_ms must be positive")
+
+        if isinstance(initial_language_mode, LanguageMode):
+            resolved_mode = initial_language_mode
+        else:
+            try:
+                resolved_mode = LanguageMode(initial_language_mode)
+            except ValueError:
+                resolved_mode = LanguageMode.AUTO
+
+        resolved_speed = (
+            float(initial_speed)
+            if float(initial_speed) in SPEED_PRESETS
+            else SPEED_PRESETS[0]
+        )
 
         self._tts = tts
         self._stt = stt
@@ -75,6 +91,7 @@ class OverlayController:
 
         self._lock = threading.RLock()
         self._listeners: list[Callable[[OverlaySnapshot], None]] = []
+        self._word_boundary_listeners: list[Callable[[int, int], None]] = []
 
         self._state: OverlayState = OverlayState.IDLE_WAIT_PASTE
         self._text: str = ""
@@ -83,11 +100,14 @@ class OverlayController:
         self._stt_committed_segments: list[str] = []
         self._stt_interim_text: str = ""
 
-        self._language_mode: LanguageMode = LanguageMode.AUTO
-        self._detected_language: DetectedLanguage = "en-CA"
-        self._speed: float = SPEED_PRESETS[0]
+        self._language_mode: LanguageMode = resolved_mode
+        self._detected_language: DetectedLanguage = (
+            "fr-CA" if resolved_mode == LanguageMode.FR_CA else "en-CA"
+        )
+        self._speed: float = resolved_speed
         self._stt_loading: bool = False
         self._tts_paused: bool = False
+        self._status_notice: str = ""
 
         self._timer_handle: Any = None
         self._timer_token: int = 0
@@ -95,6 +115,7 @@ class OverlayController:
 
         self._tts.set_callbacks(
             TTSCallbacks(
+                on_word_boundary=self._on_tts_word_boundary,
                 on_finished=self._on_tts_finished,
                 on_error=self._on_tts_error,
             )
@@ -136,6 +157,18 @@ class OverlayController:
             if listener in self._listeners:
                 self._listeners.remove(listener)
 
+    def subscribe_word_boundary(self, listener: Callable[[int, int], None]) -> None:
+        """Register a listener notified of spoken word boundaries (offset, length)."""
+        with self._lock:
+            if listener not in self._word_boundary_listeners:
+                self._word_boundary_listeners.append(listener)
+
+    def unsubscribe_word_boundary(self, listener: Callable[[int, int], None]) -> None:
+        """Remove a previously registered word-boundary listener."""
+        with self._lock:
+            if listener in self._word_boundary_listeners:
+                self._word_boundary_listeners.remove(listener)
+
     def snapshot(self) -> OverlaySnapshot:
         """Return an immutable snapshot of the current controller state."""
         with self._lock:
@@ -148,6 +181,7 @@ class OverlayController:
             self._stop_tts_locked()
             self._stop_stt_locked()
             self._stt_loading = False
+            self._status_notice = ""
             self._state = OverlayState.IDLE_WAIT_PASTE
 
             if self._text.strip():
@@ -172,6 +206,7 @@ class OverlayController:
             self._stop_tts_locked()
             self._stop_stt_locked()
             self._stt_loading = False
+            self._status_notice = ""
             self._text = ""
             self._text_source = TextSource.NONE
             self._stashed_stt_text = ""
@@ -190,6 +225,7 @@ class OverlayController:
             self._stop_tts_locked()
             self._stop_stt_locked()
             self._stt_loading = False
+            self._status_notice = ""
 
             if self._state == OverlayState.STT_CLEARED_WAIT_PASTE and self._stashed_stt_text:
                 restored = self._stashed_stt_text
@@ -212,6 +248,7 @@ class OverlayController:
 
         with self._lock:
             self._cancel_timer_locked()
+            self._status_notice = ""
             self._stashed_stt_text = ""
             self._stt_committed_segments.clear()
             self._stt_interim_text = ""
@@ -238,6 +275,7 @@ class OverlayController:
         """Handle manual keyboard edits; cancels countdown and discards any stash."""
         with self._lock:
             self._cancel_timer_locked()
+            self._status_notice = ""
             if self._state == OverlayState.STT_CLEARED_WAIT_PASTE:
                 self._stashed_stt_text = ""
                 self._stt_committed_segments.clear()
@@ -279,6 +317,7 @@ class OverlayController:
             self._cancel_timer_locked()
             self._stop_stt_locked()
             self._stt_loading = False
+            self._status_notice = ""
             self._stashed_stt_text = self._text
             self._text = ""
             self._text_source = TextSource.NONE
@@ -299,6 +338,7 @@ class OverlayController:
     def cycle_language_mode(self) -> OverlaySnapshot:
         """Cycle Auto -> English -> Français (CA) -> Auto and apply to active mode."""
         with self._lock:
+            self._status_notice = ""
             order = (LanguageMode.AUTO, LanguageMode.EN_CA, LanguageMode.FR_CA)
             next_idx = (order.index(self._language_mode) + 1) % len(order)
             self._language_mode = order[next_idx]
@@ -329,6 +369,7 @@ class OverlayController:
     def toggle_play_pause(self) -> OverlaySnapshot:
         """Pause/resume active TTS, or read current non-empty text aloud."""
         with self._lock:
+            self._status_notice = ""
             if self._state == OverlayState.TTS_SPEAKING:
                 if self._tts.is_paused():
                     self._tts.resume()
@@ -343,6 +384,67 @@ class OverlayController:
             snap = self._build_snapshot_locked()
         self._notify(snap)
         return snap
+
+    def set_status_notice(self, notice: str) -> OverlaySnapshot:
+        """Update transient status badge text without altering editor text or stash."""
+        with self._lock:
+            self._status_notice = notice.strip()
+            snap = self._build_snapshot_locked()
+        self._notify(snap)
+        return snap
+
+    def stop_for_translation(
+        self,
+        notice: str = "Translating…",
+    ) -> tuple[str, DetectedLanguage]:
+        """Stop active audio/mic and detect current language before translating."""
+        with self._lock:
+            self._cancel_timer_locked()
+            self._stop_stt_locked()
+            self._stop_tts_locked()
+            self._stt_loading = False
+            self._tts_paused = False
+            self._state = OverlayState.IDLE_WAIT_PASTE
+            self._countdown_active = False
+            self._status_notice = notice.strip()
+            source_lang: DetectedLanguage = (
+                self._detect_lang(self._text)
+                if self._text.strip()
+                else self._detected_language
+            )
+            text_snapshot = self._text
+            snap = self._build_snapshot_locked()
+        self._notify(snap)
+        return text_snapshot, source_lang
+
+    def apply_translated_text(
+        self,
+        translated_text: str,
+        target_language: DetectedLanguage,
+    ) -> bool:
+        """Replace editor text with translation, update badge, and auto-speak."""
+        if not translated_text or not translated_text.strip():
+            with self._lock:
+                self._status_notice = ""
+                snap = self._build_snapshot_locked()
+            self._notify(snap)
+            return False
+
+        with self._lock:
+            self._cancel_timer_locked()
+            self._status_notice = ""
+            self._stashed_stt_text = ""
+            self._stt_committed_segments.clear()
+            self._stt_interim_text = ""
+            self._text = translated_text
+            self._text_source = TextSource.PASTED
+            self._detected_language = target_language
+            if self._language_mode != LanguageMode.AUTO:
+                self._language_mode = LanguageMode(target_language)
+            self._start_tts_locked(translated_text, target_language)
+            snap = self._build_snapshot_locked()
+        self._notify(snap)
+        return True
 
     def _on_timer_expired(self, token: int) -> None:
         with self._lock:
@@ -419,6 +521,14 @@ class OverlayController:
             self._countdown_active = False
             snap = self._build_snapshot_locked()
         self._notify(snap)
+
+    def _on_tts_word_boundary(self, char_offset: int, char_length: int) -> None:
+        with self._lock:
+            if self._state != OverlayState.TTS_SPEAKING:
+                return
+            listeners = list(self._word_boundary_listeners)
+        for listener in listeners:
+            listener(char_offset, char_length)
 
     def _on_tts_finished(self) -> None:
         with self._lock:
@@ -520,6 +630,7 @@ class OverlayController:
             stt_loading=self._stt_loading,
             tts_paused=self._tts_paused,
             has_stashed_text=bool(self._stashed_stt_text),
+            status_notice=self._status_notice,
         )
 
     def _notify(self, snap: OverlaySnapshot) -> None:

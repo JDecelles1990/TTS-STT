@@ -1,0 +1,157 @@
+"""Pure-Python JSON settings persistence for QuickVoiceOverlay."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import tempfile
+
+from core.models import SPEED_PRESETS, LanguageMode
+
+_VALID_LANGUAGE_MODES = frozenset(mode.value for mode in LanguageMode)
+_VALID_ENGINES = frozenset({"neural", "offline"})
+
+
+@dataclass(slots=True)
+class OverlaySettings:
+    """User preferences persisted between sessions."""
+
+    replace_on_paste: bool = True
+    speed: float = 1.0
+    language_mode: str = "auto"
+    tts_engine: str = "neural"
+    en_voice: str = "en-CA-ClaraNeural"
+    fr_voice: str = "fr-CA-SylvieNeural"
+    whisper_model: str = "small"
+    font_size_compact: int = 20
+    font_size_fullscreen: int = 28
+    hotkey_auto_paste: bool = False
+    window_x: int | None = None
+    window_y: int | None = None
+    window_width: int = 680
+    window_height: int = 220
+
+
+def default_settings_path() -> Path:
+    """Return %LOCALAPPDATA%\\QuickVoiceOverlay\\settings.json with home fallback."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "QuickVoiceOverlay" / "settings.json"
+    return Path.home() / ".quickvoiceoverlay" / "settings.json"
+
+
+def _clamp_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(minimum, min(maximum, int(value)))
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _clean_str(value: object, default: str) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return default
+
+
+class SettingsStore:
+    """Atomic JSON loader/saver for OverlaySettings."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path if path is not None else default_settings_path()
+
+    def load(self) -> OverlaySettings:
+        """Load settings from disk, falling back cleanly to defaults if missing or corrupt."""
+        if not self.path.exists():
+            return OverlaySettings()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError, TypeError):
+            return OverlaySettings()
+
+        if not isinstance(data, dict):
+            return OverlaySettings()
+
+        defaults = OverlaySettings()
+        raw_speed = data.get("speed", defaults.speed)
+        speed = (
+            float(raw_speed)
+            if not isinstance(raw_speed, bool)
+            and isinstance(raw_speed, (int, float))
+            and float(raw_speed) in SPEED_PRESETS
+            else defaults.speed
+        )
+
+        lang_mode = data.get("language_mode", defaults.language_mode)
+        if not isinstance(lang_mode, str) or lang_mode not in _VALID_LANGUAGE_MODES:
+            lang_mode = defaults.language_mode
+
+        tts_engine = data.get("tts_engine", defaults.tts_engine)
+        if not isinstance(tts_engine, str) or tts_engine not in _VALID_ENGINES:
+            tts_engine = defaults.tts_engine
+
+        replace_on_paste = data.get("replace_on_paste", defaults.replace_on_paste)
+        hotkey_auto_paste = data.get("hotkey_auto_paste", defaults.hotkey_auto_paste)
+
+        return OverlaySettings(
+            replace_on_paste=(
+                replace_on_paste
+                if isinstance(replace_on_paste, bool)
+                else defaults.replace_on_paste
+            ),
+            speed=speed,
+            language_mode=lang_mode,
+            tts_engine=tts_engine,
+            en_voice=_clean_str(data.get("en_voice"), defaults.en_voice),
+            fr_voice=_clean_str(data.get("fr_voice"), defaults.fr_voice),
+            whisper_model=_clean_str(data.get("whisper_model"), defaults.whisper_model),
+            font_size_compact=_clamp_int(
+                data.get("font_size_compact"), defaults.font_size_compact, 12, 48
+            ),
+            font_size_fullscreen=_clamp_int(
+                data.get("font_size_fullscreen"), defaults.font_size_fullscreen, 14, 64
+            ),
+            hotkey_auto_paste=(
+                hotkey_auto_paste
+                if isinstance(hotkey_auto_paste, bool)
+                else defaults.hotkey_auto_paste
+            ),
+            window_x=_optional_int(data.get("window_x")),
+            window_y=_optional_int(data.get("window_y")),
+            window_width=_clamp_int(
+                data.get("window_width"), defaults.window_width, 360, 3840
+            ),
+            window_height=_clamp_int(
+                data.get("window_height"), defaults.window_height, 120, 2160
+            ),
+        )
+
+    def save(self, settings: OverlaySettings) -> None:
+        """Persist settings atomically using a temporary file in the target folder."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(asdict(settings), indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent),
+            prefix=".settings_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

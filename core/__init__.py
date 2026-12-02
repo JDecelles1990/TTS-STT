@@ -12,6 +12,7 @@ from core.models import (
     language_mode_to_stt_code,
     normalize_detected_language,
 )
+from core.settings import OverlaySettings, SettingsStore
 from core.overlay_state import (
     CLEARED_WAIT_PLACEHOLDER,
     IDLE_PLACEHOLDER,
@@ -28,9 +29,11 @@ __all__ = [
     "LISTENING_PLACEHOLDER",
     "LanguageMode",
     "OverlayController",
+    "OverlaySettings",
     "OverlaySnapshot",
     "OverlayState",
     "SPEED_PRESETS",
+    "SettingsStore",
     "TextSource",
     "ThreadingTimerDriver",
     "TimerDriver",
