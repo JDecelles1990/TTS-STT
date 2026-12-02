@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quickvoiceoverlay"
+version = "0.1.0"
+description = "Lightweight bilingual (English + Français canadien) pop-up voice desktop overlay"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "edge-tts>=6.1",
+    "lingua-language-detector>=2.0",
+    "faster-whisper>=1.0",
+    "sounddevice>=0.4.6",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["core*", "services*", "ui*", "platform_win*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
