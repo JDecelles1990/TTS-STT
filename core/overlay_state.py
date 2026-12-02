@@ -1,4 +1,4 @@
-"""Strict 4-state controller for QuickVoiceOverlay with zero Qt UI coupling."""
+"""Strict 4-state controller for TTS/STT with zero Qt UI coupling."""
 
 from __future__ import annotations
 
@@ -421,8 +421,10 @@ class OverlayController:
         self,
         translated_text: str,
         target_language: DetectedLanguage,
+        *,
+        auto_speak: bool = True,
     ) -> bool:
-        """Replace editor text with translation, update badge, and auto-speak."""
+        """Replace editor text with translation, update badge, and optionally speak."""
         if not translated_text or not translated_text.strip():
             with self._lock:
                 self._status_notice = ""
@@ -441,7 +443,13 @@ class OverlayController:
             self._detected_language = target_language
             if self._language_mode != LanguageMode.AUTO:
                 self._language_mode = LanguageMode(target_language)
-            self._start_tts_locked(translated_text, target_language)
+            if auto_speak:
+                self._start_tts_locked(translated_text, target_language)
+            else:
+                self._stop_stt_locked()
+                self._stop_tts_locked()
+                self._state = OverlayState.IDLE_WAIT_PASTE
+                self._countdown_active = False
             snap = self._build_snapshot_locked()
         self._notify(snap)
         return True

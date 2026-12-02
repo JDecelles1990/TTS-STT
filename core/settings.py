@@ -1,4 +1,4 @@
-"""Pure-Python JSON settings persistence for QuickVoiceOverlay."""
+"""Pure-Python JSON settings persistence for TTS/STT."""
 
 from __future__ import annotations
 
@@ -12,6 +12,9 @@ from core.models import SPEED_PRESETS, LanguageMode
 
 _VALID_LANGUAGE_MODES = frozenset(mode.value for mode in LanguageMode)
 _VALID_ENGINES = frozenset({"neural", "offline"})
+_VALID_TRANSLATION_PROVIDERS = frozenset(
+    {"google_free", "azure", "google_cloud", "disabled"}
+)
 
 
 @dataclass(slots=True)
@@ -28,6 +31,9 @@ class OverlaySettings:
     font_size_compact: int = 20
     font_size_fullscreen: int = 28
     hotkey_auto_paste: bool = False
+    translation_provider: str = "google_free"
+    azure_translator_region: str = "canadacentral"
+    auto_speak_translation: bool = True
     window_x: int | None = None
     window_y: int | None = None
     window_width: int = 680
@@ -35,11 +41,11 @@ class OverlaySettings:
 
 
 def default_settings_path() -> Path:
-    """Return %LOCALAPPDATA%\\QuickVoiceOverlay\\settings.json with home fallback."""
+    """Return %LOCALAPPDATA%\\TTS-STT\\settings.json with home fallback."""
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        return Path(local_app_data) / "QuickVoiceOverlay" / "settings.json"
-    return Path.home() / ".quickvoiceoverlay" / "settings.json"
+        return Path(local_app_data) / "TTS-STT" / "settings.json"
+    return Path.home() / ".tts-stt" / "settings.json"
 
 
 def _clamp_int(value: object, default: int, minimum: int, maximum: int) -> int:
@@ -99,6 +105,17 @@ class SettingsStore:
 
         replace_on_paste = data.get("replace_on_paste", defaults.replace_on_paste)
         hotkey_auto_paste = data.get("hotkey_auto_paste", defaults.hotkey_auto_paste)
+        translation_provider = data.get(
+            "translation_provider", defaults.translation_provider
+        )
+        if (
+            not isinstance(translation_provider, str)
+            or translation_provider not in _VALID_TRANSLATION_PROVIDERS
+        ):
+            translation_provider = defaults.translation_provider
+        auto_speak_translation = data.get(
+            "auto_speak_translation", defaults.auto_speak_translation
+        )
 
         return OverlaySettings(
             replace_on_paste=(
@@ -122,6 +139,16 @@ class SettingsStore:
                 hotkey_auto_paste
                 if isinstance(hotkey_auto_paste, bool)
                 else defaults.hotkey_auto_paste
+            ),
+            translation_provider=translation_provider,
+            azure_translator_region=_clean_str(
+                data.get("azure_translator_region"),
+                defaults.azure_translator_region,
+            ),
+            auto_speak_translation=(
+                auto_speak_translation
+                if isinstance(auto_speak_translation, bool)
+                else defaults.auto_speak_translation
             ),
             window_x=_optional_int(data.get("window_x")),
             window_y=_optional_int(data.get("window_y")),

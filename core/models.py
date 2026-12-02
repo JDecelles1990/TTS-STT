@@ -1,4 +1,4 @@
-"""Pure-Python domain models, enums, and state snapshots for QuickVoiceOverlay."""
+"""Pure-Python domain models, enums, and state snapshots for TTS/STT."""
 
 from __future__ import annotations
 

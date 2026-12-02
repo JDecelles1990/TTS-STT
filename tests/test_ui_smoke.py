@@ -308,7 +308,7 @@ def test_single_instance_ipc_speaks_external_and_handles_partial_chunks(
     qapp: QApplication,
     tmp_path: Path,
 ) -> None:
-    server_name = f"QuickVoiceOverlay_Test_{uuid.uuid4().hex[:8]}"
+    server_name = f"TTS_STT_Test_{uuid.uuid4().hex[:8]}"
     win, ctrl, tts, _stt, bridge, timer_driver = _make_window(tmp_path)
     ipc = SingleInstanceIPC(server_name=server_name)
     received: list[dict] = []

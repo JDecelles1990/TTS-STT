@@ -1,4 +1,4 @@
-"""Application entry point for QuickVoiceOverlay."""
+"""Application entry point for TTS/STT."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ from core.overlay_state import OverlayController
 from core.settings import OverlaySettings, SettingsStore
 from platform_win.hotkey import GlobalHotkeyManager
 from platform_win.ipc import DEFAULT_SERVER_NAME, SingleInstanceIPC
+from services.credentials import CredentialStore, InMemoryKeyringBackend
 from services.stt.mock_provider import MockSTTProvider
 from services.stt.whisper_provider import FasterWhisperSTTProvider
 from services.translate.base import MockTranslatorProvider
-from services.translate.provider import DeepTranslatorProvider
+from services.translate.provider import TranslationManager
 from services.tts.edge_provider import EdgeTTSProvider
 from services.tts.manager import DualTTSManager
 from services.tts.mock_provider import MockTTSProvider
@@ -85,7 +86,7 @@ class DemoMockTTSProvider(MockTTSProvider):
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="QuickVoiceOverlay desktop voice overlay")
+    parser = argparse.ArgumentParser(description="TTS/STT desktop voice overlay")
     parser.add_argument("--show", action="store_true", help="Summon the overlay window")
     parser.add_argument("--speak", type=str, default=None, help="Speak provided text aloud")
     parser.add_argument(
@@ -149,8 +150,8 @@ def _handle_ipc_command(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    app = QApplication(sys.argv if argv is None else ["QuickVoiceOverlay", *argv])
-    app.setApplicationName("QuickVoiceOverlay")
+    app = QApplication(sys.argv if argv is None else ["TTS/STT", *argv])
+    app.setApplicationName("TTS/STT")
     app.setWindowIcon(create_overlay_icon())
     app.setQuitOnLastWindowClosed(False)
 
@@ -165,12 +166,15 @@ def main(argv: list[str] | None = None) -> int:
     timer_driver = QTimerDriver(parent=app)
     tts_manager: DualTTSManager | None = None
     whisper_stt: FasterWhisperSTTProvider | None = None
+    translation_manager: TranslationManager | None = None
 
     if args.demo:
+        credential_store = CredentialStore(backend=InMemoryKeyringBackend())
         tts = DemoMockTTSProvider()
         stt = MockSTTProvider()
         translator = MockTranslatorProvider()
     else:
+        credential_store = CredentialStore()
         edge_tts_provider = EdgeTTSProvider(
             en_voice=settings.en_voice,
             fr_voice=settings.fr_voice,
@@ -184,7 +188,12 @@ def main(argv: list[str] | None = None) -> int:
         tts = tts_manager
         whisper_stt = FasterWhisperSTTProvider(model_size=settings.whisper_model)
         stt = whisper_stt
-        translator = DeepTranslatorProvider()
+        translation_manager = TranslationManager(
+            credential_store=credential_store,
+            provider_id=settings.translation_provider,
+            azure_region=settings.azure_translator_region,
+        )
+        translator = translation_manager
 
     controller = OverlayController(
         tts=tts,
@@ -236,7 +245,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     def open_settings_dialog() -> None:
-        dialog = SettingsDialog(settings, parent=overlay if overlay.isVisible() else None)
+        dialog = SettingsDialog(
+            settings,
+            credential_store=credential_store,
+            parent=overlay if overlay.isVisible() else None,
+        )
         if dialog.exec():
             updated = dialog.apply_to_settings()
             overlay.apply_settings(updated)
@@ -244,6 +257,11 @@ def main(argv: list[str] | None = None) -> int:
                 tts_manager.set_voices(updated.en_voice, updated.fr_voice)
             if whisper_stt is not None:
                 whisper_stt.set_model_size(updated.whisper_model)
+            if translation_manager is not None:
+                translation_manager.configure(
+                    updated.translation_provider,
+                    updated.azure_translator_region,
+                )
 
     tray.settings_requested.connect(open_settings_dialog)
     overlay.settings_requested.connect(open_settings_dialog)
@@ -253,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     def cleanup() -> None:
         hotkey.unregister()
         ipc.stop()
+        overlay.cancel_background_work()
         controller.close_overlay()
         bridge.detach()
         timer_driver.cleanup()

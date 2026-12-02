@@ -12,7 +12,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SERVER_NAME = "QuickVoiceOverlay_IPC_v1"
+DEFAULT_SERVER_NAME = "TTS_STT_IPC_v1"
 MAX_IPC_PAYLOAD_BYTES = 512 * 1024  # 512 KB cap for buffered socket reads
 
 

@@ -125,6 +125,7 @@ class FasterWhisperSTTProvider(STTProvider):
 
         self._model: object | None = None
         self._loaded_model_size: str | None = None
+        self._active_device: str = "cpu"
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -192,6 +193,7 @@ class FasterWhisperSTTProvider(STTProvider):
             from faster_whisper import WhisperModel
 
             device, compute_type = detect_whisper_device()
+            active_device = device
             try:
                 model = WhisperModel(target_size, device=device, compute_type=compute_type)
             except Exception as cuda_exc:  # noqa: BLE001
@@ -200,6 +202,7 @@ class FasterWhisperSTTProvider(STTProvider):
                         "CUDA WhisperModel init failed (%s); falling back to CPU int8",
                         cuda_exc,
                     )
+                    active_device = "cpu"
                     model = WhisperModel(target_size, device="cpu", compute_type="int8")
                 else:
                     raise
@@ -209,6 +212,7 @@ class FasterWhisperSTTProvider(STTProvider):
                     return None
                 self._model = model
                 self._loaded_model_size = target_size
+                self._active_device = active_device
             return model
         finally:
             if self._callbacks.on_loading is not None:
@@ -271,24 +275,64 @@ class FasterWhisperSTTProvider(STTProvider):
                 if self._callbacks.on_error is not None:
                     self._callbacks.on_error(str(exc) or "Microphone STT error")
 
+    def _reload_cpu_model(self, generation: int) -> object | None:
+        from faster_whisper import WhisperModel
+
+        with self._lock:
+            if generation != self._generation:
+                return None
+            target_size = self._model_size
+
+        cpu_model = WhisperModel(target_size, device="cpu", compute_type="int8")
+        with self._lock:
+            if generation != self._generation:
+                return None
+            self._model = cpu_model
+            self._loaded_model_size = target_size
+            self._active_device = "cpu"
+        return cpu_model
+
     def _transcribe_segment(
         self,
         model: object,
         segment: np.ndarray,
         generation: int,
+        *,
+        _allow_cuda_retry: bool = True,
     ) -> None:
         with self._lock:
             if generation != self._generation or not self._listening:
                 return
             language = self._language
+            active_device = self._active_device
 
-        segments_iter, info = model.transcribe(  # type: ignore[attr-defined]
-            segment,
-            language=language,
-            vad_filter=True,
-            beam_size=1,
-        )
-        text = " ".join(seg.text.strip() for seg in segments_iter if seg.text.strip()).strip()
+        try:
+            segments_iter, info = model.transcribe(  # type: ignore[attr-defined]
+                segment,
+                language=language,
+                vad_filter=True,
+                beam_size=1,
+            )
+            segments = list(segments_iter)
+        except Exception as exc:  # noqa: BLE001
+            if _allow_cuda_retry and active_device == "cuda":
+                logger.warning(
+                    "CUDA transcription runtime error (%s); reloading CPU int8",
+                    exc,
+                )
+                cpu_model = self._reload_cpu_model(generation)
+                if cpu_model is None:
+                    return
+                self._transcribe_segment(
+                    cpu_model,
+                    segment,
+                    generation,
+                    _allow_cuda_retry=False,
+                )
+                return
+            raise
+
+        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         if not text:
             return
 

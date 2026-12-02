@@ -1,15 +1,12 @@
-"""Neural edge-tts provider with temp MP3 playback and WordBoundary sync."""
+"""Neural edge-tts provider with in-memory QBuffer playback and WordBoundary sync."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
-from pathlib import Path
-import tempfile
 import threading
 
-from PySide6.QtCore import QObject, QUrl, Qt, Signal, Slot
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QUrl, Qt, Signal, Slot
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 import edge_tts
 
@@ -63,7 +60,7 @@ def align_word_boundaries(
 class _EdgeMediaBridge(QObject):
     """Main-thread Qt multimedia player bridge for EdgeTTSProvider."""
 
-    synthesis_ready = Signal(int, str, object)
+    synthesis_ready = Signal(int, bytes, object)
     synthesis_failed = Signal(int, str)
 
     def __init__(self, owner: EdgeTTSProvider, parent: QObject | None = None) -> None:
@@ -86,14 +83,14 @@ class _EdgeMediaBridge(QObject):
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
         self.player.errorOccurred.connect(self._on_player_error)
 
-    @Slot(int, str, object)
+    @Slot(int, bytes, object)
     def _on_synthesis_ready(
         self,
         generation: int,
-        audio_path: str,
+        audio_bytes: bytes,
         boundaries: object,
     ) -> None:
-        self._owner._handle_synthesis_ready(generation, audio_path, boundaries)  # noqa: SLF001
+        self._owner._handle_synthesis_ready(generation, audio_bytes, boundaries)  # noqa: SLF001
 
     @Slot(int, str)
     def _on_synthesis_failed(self, generation: int, error_msg: str) -> None:
@@ -132,7 +129,8 @@ class EdgeTTSProvider(TTSProvider):
 
         self._boundaries: list[tuple[int, int, int]] = []
         self._boundary_idx = 0
-        self._current_audio_path: str | None = None
+        self._active_bytes: QByteArray | None = None
+        self._active_buffer: QBuffer | None = None
         self._bridge = _EdgeMediaBridge(self)
 
     def set_voices(self, en_voice: str, fr_voice: str) -> None:
@@ -196,9 +194,7 @@ class EdgeTTSProvider(TTSProvider):
             self._boundaries = []
             self._boundary_idx = 0
 
-        self._bridge.player.stop()
-        self._bridge.player.setSource(QUrl())
-        self._cleanup_audio_file()
+        self._detach_buffer()
 
     def is_speaking(self) -> bool:
         with self._lock:
@@ -215,7 +211,6 @@ class EdgeTTSProvider(TTSProvider):
         voice: str,
         rate_str: str,
     ) -> None:
-        tmp_path: str | None = None
         try:
             audio_bytes, word_events = asyncio.run(
                 asyncio.wait_for(
@@ -230,19 +225,13 @@ class EdgeTTSProvider(TTSProvider):
             if not audio_bytes:
                 raise RuntimeError("Empty edge-tts audio stream")
 
-            fd, tmp_path = tempfile.mkstemp(prefix="qvo_edge_", suffix=".mp3")
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(audio_bytes)
-
             aligned = align_word_boundaries(text, word_events)
             with self._lock:
                 if generation != self._generation:
-                    self._safe_unlink(tmp_path)
                     return
 
-            self._bridge.synthesis_ready.emit(generation, tmp_path, aligned)
+            self._bridge.synthesis_ready.emit(generation, audio_bytes, aligned)
         except Exception as exc:  # noqa: BLE001
-            self._safe_unlink(tmp_path)
             with self._lock:
                 if generation != self._generation:
                     return
@@ -278,21 +267,25 @@ class EdgeTTSProvider(TTSProvider):
     def _handle_synthesis_ready(
         self,
         generation: int,
-        audio_path: str,
+        audio_bytes: bytes,
         boundaries: object,
     ) -> None:
         with self._lock:
             if generation != self._generation or not self._speaking:
-                self._safe_unlink(audio_path)
                 return
-            old_path = self._current_audio_path
-            self._current_audio_path = audio_path
             self._boundaries = list(boundaries) if isinstance(boundaries, list) else []
             self._boundary_idx = 0
             paused = self._paused
 
-        self._safe_unlink(old_path)
-        self._bridge.player.setSource(QUrl.fromLocalFile(audio_path))
+        self._detach_buffer()
+        qbytes = QByteArray(audio_bytes)
+        buf = QBuffer(self._bridge)
+        buf.setData(qbytes)
+        buf.open(QIODevice.OpenModeFlag.ReadOnly)
+        self._active_bytes = qbytes
+        self._active_buffer = buf
+
+        self._bridge.player.setSourceDevice(buf, QUrl("memory://edge.mp3"))
         if not paused:
             self._bridge.player.play()
 
@@ -330,8 +323,7 @@ class EdgeTTSProvider(TTSProvider):
             self._boundaries = []
             self._boundary_idx = 0
 
-        self._bridge.player.setSource(QUrl())
-        self._cleanup_audio_file()
+        self._detach_buffer()
         if self._callbacks.on_finished is not None:
             self._callbacks.on_finished()
 
@@ -341,22 +333,18 @@ class EdgeTTSProvider(TTSProvider):
                 return
             self._speaking = False
             self._paused = False
-        self._bridge.player.setSource(QUrl())
-        self._cleanup_audio_file()
+        self._detach_buffer()
         if self._callbacks.on_error is not None:
             self._callbacks.on_error(error_string or "Media playback error")
 
-    def _cleanup_audio_file(self) -> None:
-        with self._lock:
-            path = self._current_audio_path
-            self._current_audio_path = None
-        self._safe_unlink(path)
-
-    @staticmethod
-    def _safe_unlink(path: str | None) -> None:
-        if not path:
-            return
-        try:
-            Path(path).unlink(missing_ok=True)
-        except OSError:
-            pass
+    def _detach_buffer(self) -> None:
+        """Stop playback, detach source device, and close old QBuffer safely."""
+        self._bridge.player.stop()
+        self._bridge.player.setSourceDevice(None)
+        old_buf = self._active_buffer
+        self._active_buffer = None
+        self._active_bytes = None
+        if old_buf is not None:
+            if old_buf.isOpen():
+                old_buf.close()
+            old_buf.deleteLater()

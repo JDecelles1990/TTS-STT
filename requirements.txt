@@ -5,4 +5,5 @@ faster-whisper>=1.0
 sounddevice>=0.4.6
 numpy>=1.26
 deep-translator>=1.11
+keyring>=25.0
 pytest>=8.0

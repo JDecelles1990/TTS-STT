@@ -1,26 +1,34 @@
-"""Frameless translucent always-on-top QuickVoiceOverlay window."""
+"""Frameless translucent always-on-top TTS/STT window with shimmering neon aura."""
 
 from __future__ import annotations
 
-import math
+import time
 
-from PySide6.QtCore import QPoint, QRect, QTimer, Qt, Signal
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QEvent,
+    QParallelAnimationGroup,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QTimer,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
-    QColor,
     QGuiApplication,
     QKeyEvent,
     QKeySequence,
     QMouseEvent,
     QPainter,
-    QPainterPath,
-    QPen,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QMenu,
-    QPushButton,
     QSizeGrip,
     QVBoxLayout,
     QWidget,
@@ -32,85 +40,23 @@ from core.settings import OverlaySettings, SettingsStore
 from services.translate.base import TranslatorProvider
 from services.translate.worker import TranslationRunner
 from ui.countdown_bar import CountdownBar
+from ui.effects import (
+    NEON_HALO_MARGIN,
+    InteractiveGlassButton,
+    IridescentBackdropController,
+    IridescentLanguagePill,
+)
 from ui.qt_bridge import OverlayQtBridge
 from ui.reading_editor import ReadingEditor
-from ui.styles import (
-    ACCENT_CYAN,
-    COMPACT_RADIUS,
-    FULLSCREEN_RADIUS,
-    GLASS_BG_RGBA,
-    LANGUAGE_PILL_QSS,
-    TOP_CONTROLS_QSS,
-)
+from ui.styles import COMPACT_RADIUS, FULLSCREEN_RADIUS, TOP_CONTROLS_QSS
 
-_RESIZE_MARGIN = 8
+LanguagePillButton = IridescentLanguagePill
+
+_RESIZE_MARGIN = NEON_HALO_MARGIN + 6
 
 
-class LanguagePillButton(QPushButton):
-    """Top-left white-bordered pill displaying active mode and pulsing STT dot."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("LanguagePill")
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._listening = False
-        self._pulse_phase = 0.0
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(60)
-        self._pulse_timer.timeout.connect(self._advance_pulse)
-        self.setStyleSheet(LANGUAGE_PILL_QSS)
-
-    def set_listening(self, listening: bool) -> None:
-        """Enable pulsing mic indicator dot only while actively listening and visible."""
-        if self._listening == listening:
-            return
-        self._listening = listening
-        self._sync_pulse_state()
-        self.update()
-
-    def _sync_pulse_state(self) -> None:
-        is_offscreen = QGuiApplication.platformName().lower() == "offscreen"
-        if self._listening and self.isVisible() and not is_offscreen:
-            if not self._pulse_timer.isActive():
-                self._pulse_timer.start()
-        else:
-            self._pulse_timer.stop()
-            self._pulse_phase = 0.0
-        self.setStyleSheet(
-            LANGUAGE_PILL_QSS
-            + (
-                "\nQPushButton#LanguagePill { padding-left: 22px; }"
-                if self._listening
-                else ""
-            )
-        )
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        super().showEvent(event)
-        self._sync_pulse_state()
-
-    def hideEvent(self, event) -> None:  # noqa: N802
-        super().hideEvent(event)
-        self._sync_pulse_state()
-
-    def _advance_pulse(self) -> None:
-        self._pulse_phase = (self._pulse_phase + 0.18) % (2.0 * math.pi)
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        if not self._listening:
-            return
-        alpha = int(140 + 115 * (0.5 + 0.5 * math.sin(self._pulse_phase)))
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        dot_color = QColor(ACCENT_CYAN)
-        dot_color.setAlpha(alpha)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(dot_color)
-        cy = self.height() / 2.0
-        painter.drawEllipse(QPoint(12, int(round(cy))), 3, 3)
+def _is_offscreen() -> bool:
+    return QGuiApplication.platformName().lower() == "offscreen"
 
 
 class _TopBarDragArea(QWidget):
@@ -119,6 +65,7 @@ class _TopBarDragArea(QWidget):
     def __init__(self, overlay: OverlayWindow) -> None:
         super().__init__(overlay)
         self._overlay = overlay
+        self.setMouseTracking(True)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and not self._overlay.is_fullscreen:
@@ -137,7 +84,7 @@ class _TopBarDragArea(QWidget):
 
 
 class OverlayWindow(QWidget):
-    """Frameless translucent always-on-top glass voice overlay."""
+    """Frameless translucent always-on-top glass voice overlay with shimmering neon glow."""
 
     engine_changed = Signal(str)
     voice_changed = Signal(str, str)
@@ -167,7 +114,21 @@ class OverlayWindow(QWidget):
         self._active_translation_gen: int | None = None
 
         self._fullscreen = False
+        self._corner_radius: float = float(COMPACT_RADIUS)
+        self._transitioning_geometry = False
+        self._hiding_animated = False
         self._compact_rect = QRect(0, 0, settings.window_width, settings.window_height)
+
+        self._backdrop = IridescentBackdropController()
+        self._last_frame_ts = time.monotonic()
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._on_animation_tick)
+
+        self._summon_anim_group: QParallelAnimationGroup | None = None
+        self._hide_anim: QPropertyAnimation | None = None
+        self._fullscreen_anim_group: QParallelAnimationGroup | None = None
+
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.timeout.connect(self._reset_copy_button)
@@ -177,21 +138,33 @@ class OverlayWindow(QWidget):
         self._geometry_save_timer.setInterval(400)
         self._geometry_save_timer.timeout.connect(self.save_settings)
 
-        self.setWindowTitle("QuickVoiceOverlay")
+        self.setWindowTitle("TTS/STT")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
-        self.setMinimumSize(360, 130)
+        self.setMinimumSize(380, 150)
 
         self._build_ui()
+        self._install_interaction_filters()
         self._wire_signals()
         self._setup_shortcuts()
         self._restore_initial_geometry()
+        self._sync_translate_button_state()
         self._apply_snapshot(self._controller.snapshot())
+
+    def _get_corner_radius(self) -> float:
+        return self._corner_radius
+
+    def _set_corner_radius(self, value: float) -> None:
+        self._corner_radius = max(0.0, float(value))
+        self.update()
+
+    cornerRadius = Property(float, _get_corner_radius, _set_corner_radius)  # noqa: N815
 
     @property
     def is_fullscreen(self) -> bool:
@@ -201,11 +174,20 @@ class OverlayWindow(QWidget):
     def editor(self) -> ReadingEditor:
         return self._editor
 
+    @property
+    def backdrop(self) -> IridescentBackdropController:
+        return self._backdrop
+
     def _build_ui(self) -> None:
         self.setStyleSheet(TOP_CONTROLS_QSS)
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(
+            NEON_HALO_MARGIN,
+            NEON_HALO_MARGIN,
+            NEON_HALO_MARGIN,
+            NEON_HALO_MARGIN,
+        )
+        self._root_layout.setSpacing(0)
 
         # Top bar
         self._top_bar = _TopBarDragArea(self)
@@ -213,7 +195,7 @@ class OverlayWindow(QWidget):
         top_layout.setContentsMargins(14, 10, 12, 6)
         top_layout.setSpacing(6)
 
-        self.language_pill = LanguagePillButton(self._top_bar)
+        self.language_pill = IridescentLanguagePill(self._top_bar)
         self.language_pill.setToolTip(
             "Voice / Dictation language lock (click to switch voice/accent, "
             "right-click for voices; use 🌐 EN ⇄ FR to translate)"
@@ -225,25 +207,26 @@ class OverlayWindow(QWidget):
         self.translate_btn = self._make_top_button(
             "🌐 EN ⇄ FR",
             "Translate text (EN ⇄ FR-CA) and read aloud",
-            "TopPill",
+            "accent",
         )
-        self.copy_btn = self._make_top_button("📋", "Copy transcript", "TopControl")
-        self.clear_btn = self._make_top_button("⌫", "Clear text", "TopControl")
+        self.copy_btn = self._make_top_button("📋", "Copy transcript", "control")
+        self.clear_btn = self._make_top_button("⌫", "Clear text", "control")
         self.speed_btn = self._make_top_button(
-            f"{self._settings.speed:g}x", "Cycle playback speed", "TopPill"
+            f"{self._settings.speed:g}x", "Cycle playback speed", "pill"
         )
-        self.play_pause_btn = self._make_top_button("▶", "Play / Pause (Ctrl+Space)", "TopControl")
+        self.play_pause_btn = self._make_top_button("▶", "Play / Pause (Ctrl+Space)", "control")
         self.engine_btn = self._make_top_button(
             "Neural" if self._settings.tts_engine == "neural" else "Offline",
             "Toggle TTS Engine (Neural / Offline)",
-            "TopPill",
+            "pill",
         )
-        self.settings_btn = self._make_top_button("⚙", "Voice & Model Settings", "TopControl")
-        self.fullscreen_btn = self._make_top_button("⛶", "Toggle Fullscreen (F11)", "TopControl")
-        self.close_btn = self._make_top_button("✕", "Hide to tray (Esc)", "TopControl")
+        self.settings_btn = self._make_top_button("⚙", "Voice & Model Settings", "control")
+        self.fullscreen_btn = self._make_top_button("⛶", "Toggle Fullscreen (F11)", "control")
+        self.close_btn = self._make_top_button("✕", "Hide to tray (Esc)", "danger")
         self.close_btn.setObjectName("CloseButton")
 
-        for btn in (
+        self._interactive_buttons: tuple[InteractiveGlassButton, ...] = (
+            self.language_pill,
             self.translate_btn,
             self.copy_btn,
             self.clear_btn,
@@ -253,41 +236,58 @@ class OverlayWindow(QWidget):
             self.settings_btn,
             self.fullscreen_btn,
             self.close_btn,
-        ):
+        )
+
+        for btn in self._interactive_buttons[1:]:
             top_layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        root_layout.addWidget(self._top_bar)
+        self._root_layout.addWidget(self._top_bar)
 
         # Main paste & reading editor
         editor_container = QWidget(self)
+        editor_container.setMouseTracking(True)
         editor_layout = QHBoxLayout(editor_container)
         editor_layout.setContentsMargins(16, 2, 14, 6)
         editor_layout.setSpacing(0)
         self._editor = ReadingEditor(font_size_px=self._settings.font_size_compact, parent=self)
+        self._editor.setMouseTracking(True)
+        self._editor.viewport().setMouseTracking(True)
         editor_layout.addWidget(self._editor)
-        root_layout.addWidget(editor_container, 1)
+        self._root_layout.addWidget(editor_container, 1)
 
-        # Bottom size-grip row + 3px countdown bar
+        # Bottom size-grip row + 3px shimmering countdown bar
         grip_row = QHBoxLayout()
-        grip_row.setContentsMargins(0, 0, 4, 2)
+        grip_row.setContentsMargins(0, 0, 6, 2)
         grip_row.addStretch(1)
         self._size_grip = QSizeGrip(self)
         self._size_grip.setFixedSize(14, 10)
         self._size_grip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        grip_row.addWidget(self._size_grip, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
-        root_layout.addLayout(grip_row)
+        grip_row.addWidget(
+            self._size_grip,
+            0,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+        )
+        self._root_layout.addLayout(grip_row)
 
+        countdown_wrap = QHBoxLayout()
+        countdown_wrap.setContentsMargins(6, 0, 6, 1)
         self.countdown_bar = CountdownBar(self)
-        root_layout.addWidget(self.countdown_bar)
+        countdown_wrap.addWidget(self.countdown_bar)
+        self._root_layout.addLayout(countdown_wrap)
 
     @staticmethod
-    def _make_top_button(label: str, tooltip: str, css_class: str) -> QPushButton:
-        btn = QPushButton(label)
-        btn.setProperty("class", css_class)
+    def _make_top_button(label: str, tooltip: str, variant: str) -> InteractiveGlassButton:
+        btn = InteractiveGlassButton(label, variant=variant)
         btn.setToolTip(tooltip)
-        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
         return btn
+
+    def _install_interaction_filters(self) -> None:
+        self.installEventFilter(self)
+        self._top_bar.installEventFilter(self)
+        self._editor.installEventFilter(self)
+        self._editor.viewport().installEventFilter(self)
+        for btn in self._interactive_buttons:
+            btn.installEventFilter(self)
 
     def _wire_signals(self) -> None:
         self.language_pill.clicked.connect(self._on_language_clicked)
@@ -370,23 +370,139 @@ class OverlayWindow(QWidget):
             self._compact_rect = QRect(100, 100, w, h)
         self.setGeometry(self._compact_rect)
 
+    def _start_anim_loop(self) -> None:
+        if _is_offscreen():
+            return
+        self._last_frame_ts = time.monotonic()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def _stop_anim_loop(self) -> None:
+        self._anim_timer.stop()
+
+    def _on_animation_tick(self) -> None:
+        now = time.monotonic()
+        dt = now - self._last_frame_ts
+        self._last_frame_ts = now
+        self._backdrop.step(dt)
+        phase = self._backdrop._phase  # noqa: SLF001
+        for btn in self._interactive_buttons:
+            btn.advance_shimmer(phase)
+        self.countdown_bar.advance_shimmer(phase)
+        self.update()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            if isinstance(watched, QWidget):
+                local_pos = event.position() if hasattr(event, "position") else QPointF(0.0, 0.0)
+                mapped = watched.mapTo(self, local_pos.toPoint())
+                self._backdrop.set_hover(QPointF(mapped))
+        elif etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton and isinstance(watched, QWidget):
+                mapped = watched.mapTo(self, event.position().toPoint())
+                self._backdrop.trigger_ripple(QPointF(mapped))
+                self.update()
+        elif watched is self and etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+            self._backdrop.clear_hover()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._start_anim_loop()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_anim_loop()
+        self._backdrop.clear_hover()
+        super().hideEvent(event)
+
     def summon(self, *, open_controller: bool = True) -> None:
-        """Show, raise, activate, and focus the reading editor."""
+        """Show, raise, activate, and focus the reading editor with smooth lift-in."""
+        if self._hide_anim is not None:
+            self._hide_anim.stop()
+            self._hiding_animated = False
+
         if open_controller:
             self._controller.open_overlay()
+
+        was_hidden = not self.isVisible()
+        if _is_offscreen() or not was_hidden:
+            self.setWindowOpacity(1.0)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self._editor.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+            return
+
+        target_rect = self.geometry() if self._fullscreen else QRect(self._compact_rect)
+        start_rect = QRect(target_rect)
+        if not self._fullscreen:
+            start_rect.translate(0, 14)
+
+        self._transitioning_geometry = True
+        self.setGeometry(start_rect)
+        self.setWindowOpacity(0.0)
         self.show()
         self.raise_()
         self.activateWindow()
         self._editor.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
+        group = QParallelAnimationGroup(self)
+        fade = QPropertyAnimation(self, b"windowOpacity", group)
+        fade.setDuration(220)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        group.addAnimation(fade)
+
+        if not self._fullscreen:
+            slide = QPropertyAnimation(self, b"geometry", group)
+            slide.setDuration(220)
+            slide.setStartValue(start_rect)
+            slide.setEndValue(target_rect)
+            slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group.addAnimation(slide)
+
+        def on_finished() -> None:
+            self._transitioning_geometry = False
+            self.setWindowOpacity(1.0)
+
+        group.finished.connect(on_finished)
+        self._summon_anim_group = group
+        group.start()
+
     def hide_to_tray(self) -> None:
-        """Stop active audio/mic, persist settings, and hide overlay."""
+        """Stop active audio/mic, persist settings, and hide overlay (fade-out on desktop)."""
         self._cancel_translation()
         self._controller.close_overlay()
         self._editor.clear_highlight()
         self.save_settings()
-        self.hide()
-        self.closed_to_tray.emit()
+
+        if _is_offscreen() or not self.isVisible():
+            self.hide()
+            self.setWindowOpacity(1.0)
+            self.closed_to_tray.emit()
+            return
+
+        if self._hiding_animated:
+            return
+        self._hiding_animated = True
+
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(140)
+        anim.setStartValue(self.windowOpacity())
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        def finish_hide() -> None:
+            self._hiding_animated = False
+            self.hide()
+            self.setWindowOpacity(1.0)
+            self.closed_to_tray.emit()
+
+        anim.finished.connect(finish_hide)
+        self._hide_anim = anim
+        anim.start()
 
     def toggle_visibility(self) -> None:
         """Hide if currently visible, otherwise summon overlay."""
@@ -396,23 +512,64 @@ class OverlayWindow(QWidget):
             self.summon(open_controller=True)
 
     def toggle_fullscreen(self) -> None:
-        """Toggle between saved compact geometry and active monitor fullscreen."""
+        """Morph smoothly between saved compact neon glass card and active monitor fullscreen."""
+        if self._fullscreen_anim_group is not None:
+            self._fullscreen_anim_group.stop()
+
         if not self._fullscreen:
             self._compact_rect = self.geometry()
             self._fullscreen = True
             screen = self.screen() or QGuiApplication.primaryScreen()
-            if screen is not None:
-                self.setGeometry(screen.geometry())
+            target_rect = screen.geometry() if screen is not None else self.geometry()
+            target_radius = float(FULLSCREEN_RADIUS)
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
             self._editor.set_font_size(self._settings.font_size_fullscreen)
             self._size_grip.hide()
             self.fullscreen_btn.setText("🗗")
         else:
             self._fullscreen = False
-            self.setGeometry(self._compact_rect)
+            target_rect = QRect(self._compact_rect)
+            target_radius = float(COMPACT_RADIUS)
+            self._root_layout.setContentsMargins(
+                NEON_HALO_MARGIN,
+                NEON_HALO_MARGIN,
+                NEON_HALO_MARGIN,
+                NEON_HALO_MARGIN,
+            )
             self._editor.set_font_size(self._settings.font_size_compact)
             self._size_grip.show()
             self.fullscreen_btn.setText("⛶")
-        self.update()
+
+        if _is_offscreen() or not self.isVisible():
+            self._corner_radius = target_radius
+            self.setGeometry(target_rect)
+            self.update()
+            return
+
+        self._transitioning_geometry = True
+        group = QParallelAnimationGroup(self)
+
+        geo_anim = QPropertyAnimation(self, b"geometry", group)
+        geo_anim.setDuration(240)
+        geo_anim.setStartValue(self.geometry())
+        geo_anim.setEndValue(target_rect)
+        geo_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        group.addAnimation(geo_anim)
+
+        rad_anim = QPropertyAnimation(self, b"cornerRadius", group)
+        rad_anim.setDuration(240)
+        rad_anim.setStartValue(self._corner_radius)
+        rad_anim.setEndValue(target_radius)
+        rad_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        group.addAnimation(rad_anim)
+
+        def on_done() -> None:
+            self._transitioning_geometry = False
+            self.update()
+
+        group.finished.connect(on_done)
+        self._fullscreen_anim_group = group
+        group.start()
 
     def apply_settings(self, settings: OverlaySettings) -> None:
         """Apply updated settings from SettingsDialog."""
@@ -423,6 +580,7 @@ class OverlayWindow(QWidget):
             settings.font_size_fullscreen if self._fullscreen else settings.font_size_compact
         )
         self._editor.set_font_size(target_font)
+        self._sync_translate_button_state()
         self.save_settings()
 
     def save_settings(self) -> None:
@@ -434,21 +592,29 @@ class OverlayWindow(QWidget):
         self._settings_store.save(self._settings)
 
     def _apply_snapshot(self, snapshot: OverlaySnapshot) -> None:
+        is_translating = snapshot.status_notice == "Translating…"
+        is_speaking_active = snapshot.state == OverlayState.TTS_SPEAKING and not snapshot.tts_paused
+
         self.language_pill.setText(snapshot.pill_badge)
         self.language_pill.set_listening(snapshot.state == OverlayState.STT_LISTENING)
+        self.language_pill.set_translating(is_translating)
+        self.translate_btn.set_active_glow(is_translating)
         self.speed_btn.setText(f"{snapshot.speed:g}x")
+        self.play_pause_btn.setText("⏸" if is_speaking_active else "▶")
+        self.play_pause_btn.set_active_glow(is_speaking_active)
 
-        if snapshot.state == OverlayState.TTS_SPEAKING and not snapshot.tts_paused:
-            self.play_pause_btn.setText("⏸")
-        else:
-            self.play_pause_btn.setText("▶")
-
+        self._backdrop.set_visual_state(snapshot.state, translating=is_translating)
         self._editor.apply_snapshot(snapshot)
 
         if snapshot.countdown_active:
-            self.countdown_bar.start_countdown(snapshot.countdown_duration_ms)
+            self.countdown_bar.start_countdown(
+                snapshot.countdown_duration_ms,
+                warm=snapshot.state == OverlayState.STT_CLEARED_WAIT_PASTE,
+            )
         else:
             self.countdown_bar.stop_countdown()
+
+        self.update()
 
     def _on_language_clicked(self) -> None:
         snap = self._controller.cycle_language_mode()
@@ -461,10 +627,12 @@ class OverlayWindow(QWidget):
         if clipboard is not None:
             clipboard.setText(text)
         self.copy_btn.setText("Copied")
+        self.copy_btn.set_active_glow(True)
         self._copy_reset_timer.start(1200)
 
     def _reset_copy_button(self) -> None:
         self.copy_btn.setText("📋")
+        self.copy_btn.set_active_glow(False)
 
     def _on_speed_clicked(self) -> None:
         snap = self._controller.cycle_speed()
@@ -525,6 +693,18 @@ class OverlayWindow(QWidget):
         self.save_settings()
         self.voice_changed.emit(self._settings.en_voice, self._settings.fr_voice)
 
+    def cancel_background_work(self) -> None:
+        """Cancel any in-flight background translation task."""
+        self._cancel_translation()
+
+    def _sync_translate_button_state(self) -> None:
+        disabled = self._settings.translation_provider == "disabled"
+        self.translate_btn.setEnabled(not disabled)
+        if disabled:
+            self.translate_btn.setToolTip("Translation disabled (Offline Only)")
+        else:
+            self.translate_btn.setToolTip("Translate text (EN ⇄ FR-CA) and read aloud")
+
     def _cancel_translation(self) -> None:
         self._active_translation_gen = None
         if self._translation_runner is not None:
@@ -569,13 +749,20 @@ class OverlayWindow(QWidget):
             return
         self._active_translation_gen = None
         resolved: DetectedLanguage = "fr-CA" if target_lang == "fr-CA" else "en-CA"
-        self._controller.apply_translated_text(translated_text, resolved)
+        self._controller.apply_translated_text(
+            translated_text,
+            resolved,
+            auto_speak=self._settings.auto_speak_translation,
+        )
 
-    def _on_translation_failed(self, generation: int, _error_msg: str) -> None:
+    def _on_translation_failed(self, generation: int, error_msg: str) -> None:
         if generation != self._active_translation_gen:
             return
         self._active_translation_gen = None
-        self._controller.set_status_notice("Translation offline")
+        notice = error_msg.strip() or "Translation offline"
+        if len(notice) > 36:
+            notice = "Translation offline"
+        self._controller.set_status_notice(notice)
 
     def _adjust_font_size(self, delta: int) -> None:
         if self._fullscreen:
@@ -619,6 +806,7 @@ class OverlayWindow(QWidget):
         return Qt.CursorShape.ArrowCursor
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._backdrop.set_hover(event.position())
         edges = self._hit_test_edges(event.position().toPoint())
         self.setCursor(self._cursor_for_edges(edges))
         super().mouseMoveEvent(event)
@@ -647,28 +835,22 @@ class OverlayWindow(QWidget):
 
     def moveEvent(self, event) -> None:  # noqa: N802
         super().moveEvent(event)
-        if not self._fullscreen and self.isVisible():
+        if not self._fullscreen and not self._transitioning_geometry and self.isVisible():
             self._compact_rect = self.geometry()
             self._geometry_save_timer.start()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if not self._fullscreen and self.isVisible():
+        if not self._fullscreen and not self._transitioning_geometry and self.isVisible():
             self._compact_rect = self.geometry()
             self._geometry_save_timer.start()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        radius = float(FULLSCREEN_RADIUS if self._fullscreen else COMPACT_RADIUS)
-
-        path = QPainterPath()
-        rect = self.rect().adjusted(0, 0, -1, -1) if not self._fullscreen else self.rect()
-        path.addRoundedRect(rect, radius, radius)
-
-        r, g, b, a = GLASS_BG_RGBA
-        painter.fillPath(path, QColor(r, g, b, a))
-
-        if not self._fullscreen:
-            painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-            painter.drawPath(path)
+        self._backdrop.paint_backdrop(
+            painter,
+            self.rect(),
+            self._corner_radius,
+            is_fullscreen=self._fullscreen,
+            halo_margin=0.0 if self._fullscreen else NEON_HALO_MARGIN,
+        )

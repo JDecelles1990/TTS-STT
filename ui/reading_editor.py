@@ -17,7 +17,7 @@ from ui.styles import HIGHLIGHT_COLOR, build_editor_qss
 
 
 class ReadingEditor(QTextEdit):
-    """High-contrast transparent reading/dictation surface for QuickVoiceOverlay."""
+    """High-contrast transparent reading/dictation surface for TTS/STT."""
 
     text_pasted = Signal(str)
     user_typed = Signal(str)

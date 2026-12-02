@@ -1,1 +1,1 @@
-"""Test suite for QuickVoiceOverlay."""
+"""Test suite for TTS/STT."""
