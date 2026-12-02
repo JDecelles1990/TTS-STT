@@ -28,6 +28,7 @@ class OverlaySettings:
     en_voice: str = "en-CA-ClaraNeural"
     fr_voice: str = "fr-CA-SylvieNeural"
     whisper_model: str = "small"
+    auto_stt_delay_seconds: int = 5
     font_size_compact: int = 20
     font_size_fullscreen: int = 28
     hotkey_auto_paste: bool = False
@@ -129,6 +130,12 @@ class SettingsStore:
             en_voice=_clean_str(data.get("en_voice"), defaults.en_voice),
             fr_voice=_clean_str(data.get("fr_voice"), defaults.fr_voice),
             whisper_model=_clean_str(data.get("whisper_model"), defaults.whisper_model),
+            auto_stt_delay_seconds=_clamp_int(
+                data.get("auto_stt_delay_seconds"),
+                defaults.auto_stt_delay_seconds,
+                1,
+                60,
+            ),
             font_size_compact=_clamp_int(
                 data.get("font_size_compact"), defaults.font_size_compact, 12, 48
             ),

@@ -145,6 +145,24 @@ class OverlayController:
         with self._lock:
             self._replace_on_paste = bool(value)
 
+    @property
+    def idle_timeout_ms(self) -> int:
+        """Current Auto-STT / click-to-clear countdown duration in milliseconds."""
+        with self._lock:
+            return self._idle_timeout_ms
+
+    def set_idle_timeout_ms(self, timeout_ms: int) -> OverlaySnapshot:
+        """Update Auto-STT countdown duration live and restart active countdown if running."""
+        if timeout_ms <= 0:
+            raise ValueError("idle_timeout_ms must be positive")
+        with self._lock:
+            self._idle_timeout_ms = int(timeout_ms)
+            if self._countdown_active:
+                self._start_timer_locked()
+            snap = self._build_snapshot_locked()
+        self._notify(snap)
+        return snap
+
     def subscribe(self, listener: Callable[[OverlaySnapshot], None]) -> None:
         """Register a listener notified on every state change."""
         with self._lock:
@@ -614,11 +632,12 @@ class OverlayController:
         return detected
 
     def _placeholder_locked(self) -> str:
+        seconds = max(1, int(round(self._idle_timeout_ms / 1000.0)))
         if self._state == OverlayState.STT_CLEARED_WAIT_PASTE:
-            return CLEARED_WAIT_PLACEHOLDER
+            return f"Paste internet text now ({seconds}s)…"
         if self._state == OverlayState.STT_LISTENING:
             return LISTENING_PLACEHOLDER
-        return IDLE_PLACEHOLDER
+        return f"Paste text to read aloud… or listening in {seconds}s"
 
     def _build_snapshot_locked(self) -> OverlaySnapshot:
         return OverlaySnapshot(

@@ -544,3 +544,127 @@ def test_iridescent_neon_backdrop_hover_ripples_and_paint_smoke(
         win.hide_to_tray()
         bridge.detach()
         timer_driver.cleanup()
+
+
+def test_auto_stt_delay_settings_clamping_live_update_and_placeholders(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    # 1) SettingsStore clamping and round-trip
+    settings_path = tmp_path / "delay_settings.json"
+    store = SettingsStore(path=settings_path)
+    assert store.load().auto_stt_delay_seconds == 5
+
+    settings_path.write_text(json.dumps({"auto_stt_delay_seconds": 0}), encoding="utf-8")
+    assert store.load().auto_stt_delay_seconds == 1
+
+    settings_path.write_text(json.dumps({"auto_stt_delay_seconds": 999}), encoding="utf-8")
+    assert store.load().auto_stt_delay_seconds == 60
+
+    # 2) SettingsDialog spinbox -> OverlayWindow.apply_settings updates controller & placeholder live
+    translator = MockTranslatorProvider()
+    cfg = OverlaySettings(auto_stt_delay_seconds=5)
+    win, ctrl, _tts, stt, bridge, timer_driver = _make_window(
+        tmp_path,
+        translator,
+        settings=cfg,
+    )
+    try:
+        win.summon(open_controller=True)
+        _pump_until(lambda: "listening in 5s" in win.editor.placeholderText())
+        assert ctrl.snapshot().countdown_duration_ms == 5000
+
+        dlg = SettingsDialog(win._settings, parent=win)
+        assert dlg.auto_stt_delay_spin.value() == 5
+        dlg.auto_stt_delay_spin.setValue(12)
+        updated = dlg.apply_to_settings()
+        dlg.close()
+
+        win.apply_settings(updated)
+        _pump_until(lambda: ctrl.snapshot().countdown_duration_ms == 12000)
+        assert win.editor.placeholderText() == "Paste text to read aloud… or listening in 12s"
+        assert SettingsStore(path=tmp_path / "settings.json").load().auto_stt_delay_seconds == 12
+
+        # Cleared-wait placeholder also reflects custom delay
+        ctrl.set_idle_timeout_ms(8000)
+        ctrl._start_stt_locked()
+        stt.emit_transcript("Temporary note", is_final=True)
+        ctrl.on_text_area_clicked()
+        snap = ctrl.snapshot()
+        assert snap.state == OverlayState.STT_CLEARED_WAIT_PASTE
+        assert snap.placeholder == "Paste internet text now (8s)…"
+        assert snap.countdown_duration_ms == 8000
+    finally:
+        win.hide_to_tray()
+        bridge.detach()
+        timer_driver.cleanup()
+
+
+def test_animated_gradient_text_and_word_highlight_glide_transitions(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    translator = MockTranslatorProvider()
+    win, ctrl, tts, _stt, bridge, timer_driver = _make_window(tmp_path, translator)
+    try:
+        win.summon(open_controller=True)
+        ctrl.on_paste("Bonjour Montréal colorful iridescent speech reading")
+        _pump_until(lambda: "Bonjour Montréal" in win.editor.toPlainText())
+
+        # Step gradient phase and capture rendered editor pixels
+        win.editor.advance_visuals(0.03, 1.4)
+        img = win.editor.grab().toImage()
+        assert not img.isNull()
+        bright_colors = {
+            (
+                img.pixelColor(x, y).red(),
+                img.pixelColor(x, y).green(),
+                img.pixelColor(x, y).blue(),
+            )
+            for x in range(0, img.width(), 3)
+            for y in range(0, min(80, img.height()), 2)
+            if img.pixelColor(x, y).alpha() > 210
+            and max(
+                img.pixelColor(x, y).red(),
+                img.pixelColor(x, y).green(),
+                img.pixelColor(x, y).blue(),
+            )
+            >= 180
+        }
+        assert len(bright_colors) >= 15
+
+        # First spoken word triggers emphasis pop and rounded capsule
+        tts.emit_word_boundary(0, 7)  # "Bonjour"
+        _pump_until(lambda: win.editor.animated_word_rect is not None)
+        first_rect = win.editor.animated_word_rect
+        assert first_rect is not None
+        assert win.editor.emphasis_pop == 1.0
+
+        # Second spoken word on the same line spawns afterglow trail and glides smoothly
+        tts.emit_word_boundary(8, 8)  # "Montréal"
+        QCoreApplication.processEvents()
+        assert win.editor.trail_count >= 1
+        mid_rect_before = win.editor.animated_word_rect
+        assert mid_rect_before is not None
+
+        for step_idx in range(6):
+            win.editor.advance_visuals(0.02, 2.0 + step_idx * 0.2)
+        glided_rect = win.editor.animated_word_rect
+        assert glided_rect is not None
+        assert glided_rect.x() > first_rect.x()
+        assert 0.0 < win.editor.emphasis_pop < 1.0
+
+        # Render full frame with active capsule + emphasis overlay + trails cleanly
+        frame_with_highlight = win.grab()
+        assert not frame_with_highlight.isNull()
+
+        # Clearing highlight fades out final trail smoothly
+        tts.complete()
+        _pump_until(lambda: win.editor.animated_word_rect is None)
+        for _ in range(25):
+            win.editor.advance_visuals(0.04, 4.0)
+        assert win.editor.trail_count == 0
+    finally:
+        win.hide_to_tray()
+        bridge.detach()
+        timer_driver.cleanup()

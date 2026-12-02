@@ -389,6 +389,7 @@ class OverlayWindow(QWidget):
         for btn in self._interactive_buttons:
             btn.advance_shimmer(phase)
         self.countdown_bar.advance_shimmer(phase)
+        self._editor.advance_visuals(dt, phase)
         self.update()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
@@ -575,6 +576,7 @@ class OverlayWindow(QWidget):
         """Apply updated settings from SettingsDialog."""
         self._settings = settings
         self._controller.replace_on_paste = settings.replace_on_paste
+        self._controller.set_idle_timeout_ms(settings.auto_stt_delay_seconds * 1000)
         self.engine_btn.setText("Neural" if settings.tts_engine == "neural" else "Offline")
         target_font = (
             settings.font_size_fullscreen if self._fullscreen else settings.font_size_compact

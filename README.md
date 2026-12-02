@@ -7,7 +7,7 @@ Lightweight bilingual (**English** + **Français canadien**) desktop voice overl
 - **Shimmering Neon Glass Overlay:** Frameless always-on-top (`Qt.WindowStaysOnTopHint`) translucent window (`12px` compact / `0px` fullscreen) with animated aurora backdrop, outer shimmering neon halo, magnetic hover spotlight, click ripples, and smooth summon/hide/fullscreen transitions.
 - **Strict 4-State Controller (`core/overlay_state.py`):**
   - Enforces mutual exclusion so microphone capture (`STTProvider`) and speech playback (`TTSProvider`) never run simultaneously.
-  - **5s Auto-STT:** Opening empty starts a 5-second countdown before opening live dictation.
+  - **Configurable Auto-STT:** Opening empty starts a customizable countdown (default `5s`, configurable `1–60s` in Settings) before opening live dictation.
   - **Click-to-Clear Paste Window:** Clicking dictated text stashes it, clears the box for 5 seconds, and automatically restores dictation if nothing is pasted.
 - **Bilingual EN / FR-CA Detection (`core/lang_detect.py`):** Classifies text strictly between `en-CA` and `fr-CA` using `lingua-language-detector` with a fast heuristic fallback for short phrases (`< 4` words).
 - **Dual TTS Engine (`services/tts/`):**

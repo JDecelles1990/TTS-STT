@@ -70,7 +70,7 @@ def build_editor_qss(font_size_px: int) -> str:
         font-family: "Segoe UI";
         font-size: {font_size_px}px;
         font-weight: 400;
-        padding: 4px 2px;
+        padding: 0px;
     }}
     QScrollBar:vertical {{
         background: transparent;
@@ -111,17 +111,17 @@ QDialog {
 QLabel {
     color: #E2E8F0;
 }
-QComboBox, QLineEdit {
+QComboBox, QLineEdit, QSpinBox {
     background-color: #161926;
     color: #F8FAFC;
     border: 1px solid rgba(148, 163, 184, 0.25);
     border-radius: 7px;
     padding: 5px 9px;
 }
-QComboBox:hover, QLineEdit:hover {
+QComboBox:hover, QLineEdit:hover, QSpinBox:hover {
     border-color: rgba(56, 189, 248, 0.55);
 }
-QComboBox:focus, QLineEdit:focus {
+QComboBox:focus, QLineEdit:focus, QSpinBox:focus {
     border-color: #38BDF8;
     background-color: #1A1E2E;
 }

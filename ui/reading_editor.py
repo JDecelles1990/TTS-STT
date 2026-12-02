@@ -1,23 +1,51 @@
-"""Custom transparent QTextEdit with plain-text paste, click-to-clear, and word highlight."""
+"""Custom transparent QTextEdit with animated colorful gradient text and gliding word emphasis."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QMimeData, Qt, Signal
+import math
+
+from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QFont,
+    QLinearGradient,
     QMouseEvent,
+    QPainter,
+    QPainterPath,
     QPalette,
+    QPen,
+    QPixmap,
+    QRadialGradient,
     QTextBlockFormat,
     QTextCursor,
 )
 from PySide6.QtWidgets import QFrame, QTextEdit, QWidget
 
 from core.models import OverlaySnapshot, OverlayState, TextSource
+from ui.effects import lerp, lerp_color
 from ui.styles import HIGHLIGHT_COLOR, build_editor_qss
+
+# High-luminance colorful pastel-neon stops for effortless dark-glass readability
+_READABLE_GRADIENT_PALETTE: tuple[QColor, ...] = (
+    QColor("#67E8F9"),  # Luminous Ice Cyan
+    QColor("#93C5FD"),  # Radiant Sky Blue
+    QColor("#DDD6FE"),  # Soft Iridescent Lavender
+    QColor("#F9A8D4"),  # Luminous Rose Quartz
+    QColor("#FDE68A"),  # Champagne Solar Gold
+    QColor("#6EE7B7"),  # Neon Mint Aqua
+)
+
+_STT_GRADIENT_PALETTE: tuple[QColor, ...] = (
+    QColor("#6EE7B7"),  # Aurora Mint
+    QColor("#67E8F9"),  # Ice Cyan
+    QColor("#A5B4FC"),  # Soft Periwinkle
+    QColor("#F0ABFC"),  # Pastel Fuchsia
+    QColor("#99F6E4"),  # Seafoam Glow
+)
 
 
 class ReadingEditor(QTextEdit):
-    """High-contrast transparent reading/dictation surface for TTS/STT."""
+    """High-contrast transparent reading/dictation surface with animated gradient typography."""
 
     text_pasted = Signal(str)
     user_typed = Signal(str)
@@ -27,7 +55,16 @@ class ReadingEditor(QTextEdit):
         super().__init__(parent)
         self._font_size_px = font_size_px
         self._text_source = TextSource.NONE
+        self._visual_state = OverlayState.IDLE_WAIT_PASTE
         self._syncing = False
+
+        # Animated typography & word-emphasis transition state
+        self._gradient_phase: float = 0.0
+        self._active_span: tuple[int, int] | None = None
+        self._target_word_rect: QRectF | None = None
+        self._animated_word_rect: QRectF | None = None
+        self._emphasis_pop: float = 0.0
+        self._trail_pills: list[tuple[QRectF, float]] = []
 
         self.setObjectName("ReadingEditor")
         self.setFrameStyle(QFrame.Shape.NoFrame)
@@ -42,20 +79,74 @@ class ReadingEditor(QTextEdit):
 
         self.set_font_size(font_size_px)
         self.textChanged.connect(self._on_text_changed)
+        self.verticalScrollBar().valueChanged.connect(self._refresh_active_word_geometry)
 
     @property
     def font_size_px(self) -> int:
         return self._font_size_px
 
+    @property
+    def emphasis_pop(self) -> float:
+        return self._emphasis_pop
+
+    @property
+    def animated_word_rect(self) -> QRectF | None:
+        return QRectF(self._animated_word_rect) if self._animated_word_rect is not None else None
+
+    @property
+    def trail_count(self) -> int:
+        return len(self._trail_pills)
+
     def set_font_size(self, font_size_px: int) -> None:
-        """Update pixel font size while keeping the dark-glass transparent stylesheet."""
+        """Update pixel font size on both stylesheet and QTextDocument."""
         self._font_size_px = max(12, min(64, int(font_size_px)))
+        font = QFont("Segoe UI")
+        font.setPixelSize(self._font_size_px)
+        self.setFont(font)
+        self.document().setDefaultFont(font)
         self.setStyleSheet(build_editor_qss(self._font_size_px))
         self._apply_line_height()
+        self._refresh_active_word_geometry()
+        self.viewport().update()
+
+    def advance_visuals(self, dt_s: float, phase: float) -> None:
+        """Step dynamic text color gradient, gliding word pill, emphasis pop, and trails."""
+        dt = max(0.001, min(0.08, dt_s))
+        self._gradient_phase = phase
+
+        # Smooth spring-glide of synchronized word capsule
+        if self._target_word_rect is not None:
+            if self._animated_word_rect is None:
+                self._animated_word_rect = QRectF(self._target_word_rect)
+            else:
+                blend = min(1.0, dt * 22.0)
+                cur = self._animated_word_rect
+                tgt = self._target_word_rect
+                self._animated_word_rect = QRectF(
+                    lerp(cur.x(), tgt.x(), blend),
+                    lerp(cur.y(), tgt.y(), blend),
+                    lerp(cur.width(), tgt.width(), blend),
+                    lerp(cur.height(), tgt.height(), blend),
+                )
+
+        if self._emphasis_pop > 0.0:
+            self._emphasis_pop = max(0.0, self._emphasis_pop - dt * 4.2)
+
+        if self._trail_pills:
+            updated_trails: list[tuple[QRectF, float]] = []
+            for rect, alpha in self._trail_pills:
+                next_alpha = alpha - dt * 3.6
+                if next_alpha > 0.02:
+                    updated_trails.append((rect, next_alpha))
+            self._trail_pills = updated_trails
+
+        if self.toPlainText() or self._trail_pills:
+            self.viewport().update()
 
     def apply_snapshot(self, snapshot: OverlaySnapshot) -> None:
         """Synchronize editor content, placeholder, and highlight state with snapshot."""
         self._text_source = snapshot.text_source
+        self._visual_state = snapshot.state
         self.setPlaceholderText(snapshot.placeholder)
 
         if self.toPlainText() != snapshot.text:
@@ -73,6 +164,7 @@ class ReadingEditor(QTextEdit):
 
         if snapshot.state != OverlayState.TTS_SPEAKING:
             self.clear_highlight()
+        self.viewport().update()
 
     def insertFromMimeData(self, source: QMimeData) -> None:  # noqa: N802
         """Intercept paste to force plain text and emit text_pasted without HTML."""
@@ -97,7 +189,7 @@ class ReadingEditor(QTextEdit):
         super().mousePressEvent(event)
 
     def highlight_word(self, char_offset: int, char_length: int) -> None:
-        """Highlight the active spoken word using translucent cyan ExtraSelection."""
+        """Highlight the active spoken word with gliding iridescent emphasis & afterglow."""
         doc_len = max(0, self.document().characterCount() - 1)
         if doc_len <= 0 or char_length <= 0 or char_offset < 0 or char_offset >= doc_len:
             self.clear_highlight()
@@ -118,15 +210,291 @@ class ReadingEditor(QTextEdit):
         self.setTextCursor(scroll_cursor)
         self.ensureCursorVisible()
 
+        new_rect = self._compute_word_rect(char_offset, end_offset)
+        prev_rect = self._animated_word_rect or self._target_word_rect
+        if prev_rect is not None and new_rect is not None and prev_rect != new_rect:
+            self._trail_pills.append((QRectF(prev_rect), 1.0))
+            if len(self._trail_pills) > 4:
+                self._trail_pills = self._trail_pills[-4:]
+
+        self._active_span = (char_offset, end_offset)
+        self._target_word_rect = new_rect
+        if new_rect is not None:
+            if (
+                self._animated_word_rect is None
+                or abs(new_rect.center().y() - self._animated_word_rect.center().y())
+                > max(12.0, new_rect.height() * 0.65)
+            ):
+                # New utterance or wrapped line: snap Y cleanly and pop with emphasis
+                self._animated_word_rect = QRectF(new_rect)
+        self._emphasis_pop = 1.0
+        self.viewport().update()
+
     def clear_highlight(self) -> None:
-        """Clear any active spoken-word highlight."""
+        """Clear active spoken-word highlight and let final capsule fade smoothly."""
         if self.extraSelections():
             self.setExtraSelections([])
+        if self._animated_word_rect is not None:
+            self._trail_pills.append((QRectF(self._animated_word_rect), 0.85))
+            if len(self._trail_pills) > 4:
+                self._trail_pills = self._trail_pills[-4:]
+        self._active_span = None
+        self._target_word_rect = None
+        self._animated_word_rect = None
+        self._emphasis_pop = 0.0
+        self.viewport().update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_active_word_geometry()
+
+    def _refresh_active_word_geometry(self) -> None:
+        if self._active_span is None:
+            return
+        start, end = self._active_span
+        updated = self._compute_word_rect(start, end)
+        self._target_word_rect = updated
+        if updated is not None and self._animated_word_rect is None:
+            self._animated_word_rect = QRectF(updated)
+
+    def _compute_word_rect(self, start: int, end: int) -> QRectF | None:
+        if end <= start:
+            return None
+        c_start = QTextCursor(self.document())
+        c_start.setPosition(start)
+        r_start = self.cursorRect(c_start)
+
+        c_end = QTextCursor(self.document())
+        c_end.setPosition(end)
+        r_end = self.cursorRect(c_end)
+
+        if abs(r_end.top() - r_start.top()) <= max(6, r_start.height() // 2) and r_end.left() >= r_start.left():
+            width = max(8.0, float(r_end.left() - r_start.left()))
+            return QRectF(
+                float(r_start.left()) - 3.0,
+                float(r_start.top()) - 1.0,
+                width + 6.0,
+                float(max(r_start.height(), r_end.height())) + 2.0,
+            )
+
+        # Fallback if word end wrapped onto next line: measure with fontMetrics
+        word_text = self.toPlainText()[start:end]
+        fm_width = float(self.fontMetrics().horizontalAdvance(word_text))
+        return QRectF(
+            float(r_start.left()) - 3.0,
+            float(r_start.top()) - 1.0,
+            max(10.0, fm_width + 6.0),
+            float(r_start.height()) + 2.0,
+        )
+
+    def _build_flowing_text_gradient(self, width: float, height: float) -> QLinearGradient:
+        palette = (
+            _STT_GRADIENT_PALETTE
+            if self._visual_state == OverlayState.STT_LISTENING
+            else _READABLE_GRADIENT_PALETTE
+        )
+        cx = width * 0.5
+        cy = height * 0.5
+        span = max(width, height, 240.0) * 0.72
+        angle = self._gradient_phase * 0.55
+        dx = math.cos(angle) * span
+        dy = math.sin(angle * 0.7) * (span * 0.45)
+
+        grad = QLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy)
+        n = len(palette)
+        shift = (self._gradient_phase * 0.22) % float(n)
+
+        steps = 6
+        for i in range(steps + 1):
+            t = i / steps
+            pos_f = (shift + t * (n - 1)) % n
+            idx_a = int(math.floor(pos_f)) % n
+            idx_b = (idx_a + 1) % n
+            frac = pos_f - math.floor(pos_f)
+            grad.setColorAt(t, lerp_color(palette[idx_a], palette[idx_b], frac))
+        return grad
+
+    def _paint_trail_pills(self, painter: QPainter) -> None:
+        for rect, alpha in self._trail_pills:
+            fade = max(0.0, min(1.0, alpha))
+            pill_path = QPainterPath()
+            pill_path.addRoundedRect(rect, 7.0, 7.0)
+            grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            grad.setColorAt(0.0, QColor(56, 189, 248, int(38 * fade)))
+            grad.setColorAt(1.0, QColor(232, 121, 249, int(36 * fade)))
+            painter.fillPath(pill_path, grad)
+
+    def _paint_active_word_capsule(self, painter: QPainter, rect: QRectF) -> None:
+        pop = self._emphasis_pop
+        expand_x = 2.4 * pop
+        expand_y = 1.6 * pop
+        capsule = rect.adjusted(-expand_x, -expand_y, expand_x, expand_y)
+        radius = min(8.0, capsule.height() * 0.30)
+
+        # 1) Soft outer neon radial bloom behind spoken word
+        halo_radius = max(capsule.width() * 0.78, capsule.height() * 1.35, 32.0)
+        halo = QRadialGradient(capsule.center(), halo_radius)
+        halo.setColorAt(0.0, QColor(56, 189, 248, int(76 + 44 * pop)))
+        halo.setColorAt(0.55, QColor(168, 85, 247, int(42 + 28 * pop)))
+        halo.setColorAt(1.0, QColor(232, 121, 249, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawEllipse(capsule.center(), halo_radius, capsule.height() * 0.95)
+
+        # 2) Colorful translucent iridescent capsule fill
+        path = QPainterPath()
+        path.addRoundedRect(capsule, radius, radius)
+        fill = QLinearGradient(capsule.left(), capsule.top(), capsule.right(), capsule.bottom())
+        fill.setColorAt(0.0, QColor(0, 210, 255, int(92 + 34 * pop)))
+        fill.setColorAt(0.52, QColor(139, 92, 246, int(88 + 30 * pop)))
+        fill.setColorAt(1.0, QColor(244, 114, 182, int(84 + 28 * pop)))
+        painter.fillPath(path, fill)
+
+        # 3) Crisp iridescent rim
+        rim = QLinearGradient(capsule.left(), capsule.top(), capsule.right(), capsule.top())
+        rim.setColorAt(0.0, QColor(125, 211, 252, int(205 + 45 * pop)))
+        rim.setColorAt(0.5, QColor(240, 171, 252, int(195 + 45 * pop)))
+        rim.setColorAt(1.0, QColor(253, 224, 71, int(190 + 45 * pop)))
+        painter.setPen(QPen(rim, 1.3))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        # 4) Luminous animated gradient emphasis underline bar
+        bar_h = 2.5
+        bar_rect = QRectF(
+            capsule.left() + 3.0,
+            capsule.bottom() - bar_h - 0.5,
+            max(4.0, capsule.width() - 6.0),
+            bar_h,
+        )
+        bar_path = QPainterPath()
+        bar_path.addRoundedRect(bar_rect, 1.25, 1.25)
+        bar_grad = QLinearGradient(bar_rect.left(), bar_rect.top(), bar_rect.right(), bar_rect.top())
+        bar_grad.setColorAt(0.0, QColor("#00F5FF"))
+        bar_grad.setColorAt(0.5, QColor("#F0ABFC"))
+        bar_grad.setColorAt(1.0, QColor("#FDE047"))
+        painter.fillPath(bar_path, bar_grad)
+
+    def _paint_user_selection(self, painter: QPainter) -> None:
+        sel_cursor = self.textCursor()
+        if not sel_cursor.hasSelection():
+            return
+        sel_rect = self._compute_word_rect(
+            sel_cursor.selectionStart(),
+            sel_cursor.selectionEnd(),
+        )
+        if sel_rect is not None:
+            path = QPainterPath()
+            path.addRoundedRect(sel_rect, 5.0, 5.0)
+            painter.fillPath(path, QColor(56, 189, 248, 86))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self.toPlainText():
+            super().paintEvent(event)
+            return
+
+        vp_size = self.viewport().size()
+        if vp_size.width() <= 0 or vp_size.height() <= 0:
+            return
+
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # 1) User mouse selection + fading spoken-word trails + active gliding emphasis capsule
+        self._paint_user_selection(painter)
+        if self._trail_pills:
+            self._paint_trail_pills(painter)
+        if self._animated_word_rect is not None:
+            self._paint_active_word_capsule(painter, self._animated_word_rect)
+
+        # 2) Dynamic animated colorful readable gradient text layer
+        dpr = self.devicePixelRatioF()
+        text_layer = QPixmap(
+            max(1, int(round(vp_size.width() * dpr))),
+            max(1, int(round(vp_size.height() * dpr))),
+        )
+        text_layer.setDevicePixelRatio(dpr)
+        text_layer.fill(Qt.GlobalColor.transparent)
+
+        scroll_x = float(self.horizontalScrollBar().value())
+        scroll_y = float(self.verticalScrollBar().value())
+
+        tp = QPainter(text_layer)
+        tp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        tp.translate(-scroll_x, -scroll_y)
+        self.document().drawContents(
+            tp,
+            QRectF(scroll_x, scroll_y, float(vp_size.width()), float(vp_size.height())),
+        )
+        tp.resetTransform()
+        tp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+        tp.fillRect(
+            QRectF(0.0, 0.0, float(vp_size.width()), float(vp_size.height())),
+            self._build_flowing_text_gradient(float(vp_size.width()), float(vp_size.height())),
+        )
+        tp.end()
+
+        painter.drawPixmap(0, 0, text_layer)
+
+        # 3) Spoken-word bright Solar-Gold -> Pearl-White -> Cyan foreground emphasis pass
+        if self._target_word_rect is not None:
+            focus_clip = self._target_word_rect.adjusted(-4.0, -3.0, 4.0, 3.0)
+            emph_layer = QPixmap(
+                max(1, int(round(vp_size.width() * dpr))),
+                max(1, int(round(vp_size.height() * dpr))),
+            )
+            emph_layer.setDevicePixelRatio(dpr)
+            emph_layer.fill(Qt.GlobalColor.transparent)
+
+            ep = QPainter(emph_layer)
+            ep.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            ep.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            ep.setClipRect(focus_clip)
+            ep.translate(-scroll_x, -scroll_y)
+            self.document().drawContents(
+                ep,
+                QRectF(scroll_x, scroll_y, float(vp_size.width()), float(vp_size.height())),
+            )
+            ep.resetTransform()
+            ep.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+            word_grad = QLinearGradient(
+                focus_clip.left(),
+                focus_clip.top(),
+                focus_clip.right(),
+                focus_clip.bottom(),
+            )
+            word_grad.setColorAt(0.0, QColor("#FEF08A"))  # Luminous Solar Gold
+            word_grad.setColorAt(0.48, QColor("#FFFFFF"))  # Pure Pearl White
+            word_grad.setColorAt(1.0, QColor("#67E8F9"))  # Electric Ice Cyan
+            ep.fillRect(focus_clip, word_grad)
+            ep.end()
+
+            # Subtle neon glow halo behind emphasized glyphs + crisp foreground
+            painter.save()
+            painter.setOpacity(0.42 + 0.25 * self._emphasis_pop)
+            painter.drawPixmap(QPointF(0.0, 0.8), emph_layer)
+            painter.restore()
+            painter.drawPixmap(0, 0, emph_layer)
+
+        # 4) Crisp neon caret when focused & not actively speaking
+        if self.hasFocus() and self._visual_state != OverlayState.TTS_SPEAKING:
+            caret = self.cursorRect()
+            caret_col = QColor("#67E8F9")
+            caret_col.setAlpha(int(165 + 85 * (0.5 + 0.5 * math.sin(self._gradient_phase * 4.2))))
+            painter.fillRect(
+                QRectF(float(caret.left()), float(caret.top()), 2.0, float(caret.height())),
+                caret_col,
+            )
+
+        painter.end()
 
     def _on_text_changed(self) -> None:
         if self._syncing:
             return
         self._apply_line_height()
+        self.viewport().update()
         self.user_typed.emit(self.toPlainText())
 
     def _apply_line_height(self) -> None:

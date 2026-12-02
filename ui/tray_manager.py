@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSpinBox,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -100,6 +101,15 @@ class SettingsDialog(QDialog):
         else:
             self.whisper_combo.setCurrentText(settings.whisper_model)
         form.addRow("Whisper Model:", self.whisper_combo)
+
+        self.auto_stt_delay_spin = QSpinBox(self)
+        self.auto_stt_delay_spin.setRange(1, 60)
+        self.auto_stt_delay_spin.setSuffix(" s")
+        self.auto_stt_delay_spin.setToolTip(
+            "Seconds to wait in an empty or cleared box before Auto-STT starts listening"
+        )
+        self.auto_stt_delay_spin.setValue(settings.auto_stt_delay_seconds)
+        form.addRow("Auto-STT Delay:", self.auto_stt_delay_spin)
 
         self.replace_checkbox = QCheckBox("Replace existing text on paste", self)
         self.replace_checkbox.setChecked(settings.replace_on_paste)
@@ -276,6 +286,7 @@ class SettingsDialog(QDialog):
         self._settings.whisper_model = (
             self.whisper_combo.currentText().strip() or "small"
         )
+        self._settings.auto_stt_delay_seconds = int(self.auto_stt_delay_spin.value())
         self._settings.replace_on_paste = self.replace_checkbox.isChecked()
         self._settings.hotkey_auto_paste = (
             self.hotkey_auto_paste_checkbox.isChecked()
