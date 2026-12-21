@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
+    QKeyEvent,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -18,6 +20,7 @@ from PySide6.QtGui import (
     QRadialGradient,
     QTextBlockFormat,
     QTextCursor,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import QFrame, QTextEdit, QWidget
 
@@ -44,12 +47,53 @@ _STT_GRADIENT_PALETTE: tuple[QColor, ...] = (
 )
 
 
+def snap_to_word_start(text: str, char_index: int) -> int | None:
+    """Snap a plain-text character index to the start of the clicked/nearest word."""
+    if not text or not text.strip():
+        return None
+
+    idx = max(0, min(len(text), int(char_index)))
+
+    if idx < len(text) and not text[idx].isspace():
+        start = idx
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+        return start
+
+    if idx > 0 and not text[idx - 1].isspace():
+        start = idx - 1
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+        return start
+
+    next_pos = idx
+    while next_pos < len(text) and text[next_pos].isspace():
+        next_pos += 1
+    next_start: int | None = next_pos if next_pos < len(text) else None
+
+    prev_end = idx - 1
+    while prev_end >= 0 and text[prev_end].isspace():
+        prev_end -= 1
+    prev_start: int | None = None
+    if prev_end >= 0:
+        prev_start = prev_end
+        while prev_start > 0 and not text[prev_start - 1].isspace():
+            prev_start -= 1
+
+    if next_start is None:
+        return prev_start
+    if prev_start is None:
+        return next_start
+    return next_start if (next_start - idx) <= (idx - prev_end) else prev_start
+
+
 class ReadingEditor(QTextEdit):
     """High-contrast transparent reading/dictation surface with animated gradient typography."""
 
     text_pasted = Signal(str)
     user_typed = Signal(str)
     stt_click_to_clear = Signal()
+    word_jump_requested = Signal(int)
 
     def __init__(self, font_size_px: int = 20, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +101,8 @@ class ReadingEditor(QTextEdit):
         self._text_source = TextSource.NONE
         self._visual_state = OverlayState.IDLE_WAIT_PASTE
         self._syncing = False
+        self._user_scrolling = False
+        self._pointer_in_viewport = False
 
         # Animated typography & word-emphasis transition state
         self._gradient_phase: float = 0.0
@@ -71,6 +117,8 @@ class ReadingEditor(QTextEdit):
         self.setAcceptRichText(False)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.viewport().setAutoFillBackground(False)
+        self.setToolTip("Double-click or Ctrl+Click any word to start reading there")
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
 
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Text, QColor("#F8FAFC"))
@@ -80,6 +128,7 @@ class ReadingEditor(QTextEdit):
         self.set_font_size(font_size_px)
         self.textChanged.connect(self._on_text_changed)
         self.verticalScrollBar().valueChanged.connect(self._refresh_active_word_geometry)
+        self.verticalScrollBar().sliderPressed.connect(self._on_scrollbar_pressed)
 
     @property
     def font_size_px(self) -> int:
@@ -96,6 +145,23 @@ class ReadingEditor(QTextEdit):
     @property
     def trail_count(self) -> int:
         return len(self._trail_pills)
+
+    @property
+    def user_scrolling(self) -> bool:
+        return self._user_scrolling
+
+    def reset_user_scrolling(self) -> None:
+        """Resume automatic highlight scroll tracking."""
+        self._user_scrolling = False
+
+    def word_start_offset_at(self, pos: QPoint) -> int | None:
+        """Resolve a viewport pixel coordinate to the snapped word-start offset."""
+        cursor = self.cursorForPosition(pos)
+        return snap_to_word_start(self.toPlainText(), cursor.position())
+
+    def _on_scrollbar_pressed(self) -> None:
+        if self._visual_state == OverlayState.TTS_SPEAKING:
+            self._user_scrolling = True
 
     def set_font_size(self, font_size_px: int) -> None:
         """Update pixel font size on both stylesheet and QTextDocument."""
@@ -150,6 +216,7 @@ class ReadingEditor(QTextEdit):
         self.setPlaceholderText(snapshot.placeholder)
 
         if self.toPlainText() != snapshot.text:
+            self._user_scrolling = False
             self._syncing = True
             try:
                 self.setPlainText(snapshot.text)
@@ -164,6 +231,7 @@ class ReadingEditor(QTextEdit):
 
         if snapshot.state != OverlayState.TTS_SPEAKING:
             self.clear_highlight()
+        self._update_hover_cursor()
         self.viewport().update()
 
     def insertFromMimeData(self, source: QMimeData) -> None:  # noqa: N802
@@ -175,18 +243,98 @@ class ReadingEditor(QTextEdit):
             return
         self.text_pasted.emit(raw_text)
 
+    def _can_word_jump(self) -> bool:
+        return (
+            self._visual_state
+            not in (OverlayState.STT_LISTENING, OverlayState.STT_CLEARED_WAIT_PASTE)
+            and bool(self.toPlainText().strip())
+        )
+
+    def _update_hover_cursor(
+        self,
+        modifiers: Qt.KeyboardModifier | None = None,
+    ) -> None:
+        mods = modifiers if modifiers is not None else QGuiApplication.keyboardModifiers()
+        if (
+            self._pointer_in_viewport
+            and bool(mods & Qt.KeyboardModifier.ControlModifier)
+            and self._can_word_jump()
+        ):
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._pointer_in_viewport = True
+        self._update_hover_cursor()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._pointer_in_viewport = False
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._pointer_in_viewport = True
+        self._update_hover_cursor(event.modifiers())
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        super().keyPressEvent(event)
+        if event.key() == Qt.Key.Key_Control:
+            self._update_hover_cursor(event.modifiers() | Qt.KeyboardModifier.ControlModifier)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        super().keyReleaseEvent(event)
+        if event.key() == Qt.Key.Key_Control:
+            self._update_hover_cursor(event.modifiers() & ~Qt.KeyboardModifier.ControlModifier)
+
+    def _emit_word_jump_at(self, pos: QPoint) -> bool:
+        offset = self.word_start_offset_at(pos)
+        if offset is None:
+            return False
+        cursor = self.textCursor()
+        cursor.setPosition(offset)
+        self.setTextCursor(cursor)
+        self.reset_user_scrolling()
+        self.word_jump_requested.emit(offset)
+        return True
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """Trigger 5s click-to-clear when clicking displayed STT text, keeping focus."""
+        """Handle Ctrl+Click word jump first, preserving 5s STT click-to-clear."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            has_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            if has_ctrl:
+                if self._can_word_jump() and self._emit_word_jump_at(
+                    event.position().toPoint()
+                ):
+                    event.accept()
+                    self.setFocus(Qt.FocusReason.MouseFocusReason)
+                    return
+            elif self._text_source == TextSource.STT and bool(self.toPlainText().strip()):
+                self.stt_click_to_clear.emit()
+                event.accept()
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        """Jump TTS playback to double-clicked word without keeping text selection."""
         if (
             event.button() == Qt.MouseButton.LeftButton
-            and self._text_source == TextSource.STT
-            and bool(self.toPlainText().strip())
+            and self._can_word_jump()
+            and self._emit_word_jump_at(event.position().toPoint())
         ):
-            self.stt_click_to_clear.emit()
             event.accept()
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             return
-        super().mousePressEvent(event)
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        """Pause auto-scroll when the user scrolls manually during TTS playback."""
+        if self._visual_state == OverlayState.TTS_SPEAKING:
+            self._user_scrolling = True
+        super().wheelEvent(event)
 
     def highlight_word(self, char_offset: int, char_length: int) -> None:
         """Highlight the active spoken word with gliding iridescent emphasis & afterglow."""
@@ -205,10 +353,11 @@ class ReadingEditor(QTextEdit):
         selection.format.setBackground(QColor(HIGHLIGHT_COLOR))
         self.setExtraSelections([selection])
 
-        scroll_cursor = self.textCursor()
-        scroll_cursor.setPosition(end_offset)
-        self.setTextCursor(scroll_cursor)
-        self.ensureCursorVisible()
+        if not self._user_scrolling:
+            scroll_cursor = self.textCursor()
+            scroll_cursor.setPosition(end_offset)
+            self.setTextCursor(scroll_cursor)
+            self.ensureCursorVisible()
 
         new_rect = self._compute_word_rect(char_offset, end_offset)
         prev_rect = self._animated_word_rect or self._target_word_rect
@@ -502,9 +651,14 @@ class ReadingEditor(QTextEdit):
         self._syncing = True
         try:
             cursor = QTextCursor(self.document())
+            join_undo = not was_syncing and self.document().isUndoAvailable()
+            if join_undo:
+                cursor.joinPreviousEditBlock()
             cursor.select(QTextCursor.SelectionType.Document)
             fmt = QTextBlockFormat()
             fmt.setLineHeight(145.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
             cursor.mergeBlockFormat(fmt)
+            if join_undo:
+                cursor.endEditBlock()
         finally:
             self._syncing = was_syncing

@@ -12,6 +12,7 @@ from core.models import SPEED_PRESETS, LanguageMode
 
 _VALID_LANGUAGE_MODES = frozenset(mode.value for mode in LanguageMode)
 _VALID_ENGINES = frozenset({"neural", "offline"})
+_VALID_STT_AUDIO_SOURCES = frozenset({"system_loopback", "microphone"})
 _VALID_TRANSLATION_PROVIDERS = frozenset(
     {"google_free", "azure", "google_cloud", "disabled"}
 )
@@ -27,14 +28,16 @@ class OverlaySettings:
     tts_engine: str = "neural"
     en_voice: str = "en-CA-ClaraNeural"
     fr_voice: str = "fr-CA-SylvieNeural"
-    whisper_model: str = "small"
+    whisper_model: str = "base.en"
+    stt_audio_source: str = "system_loopback"
+    stt_device_name: str = ""
     auto_stt_delay_seconds: int = 5
     font_size_compact: int = 20
-    font_size_fullscreen: int = 28
     hotkey_auto_paste: bool = False
     translation_provider: str = "google_free"
     azure_translator_region: str = "canadacentral"
     auto_speak_translation: bool = True
+    history_logging_enabled: bool = True
     window_x: int | None = None
     window_y: int | None = None
     window_width: int = 680
@@ -104,6 +107,18 @@ class SettingsStore:
         if not isinstance(tts_engine, str) or tts_engine not in _VALID_ENGINES:
             tts_engine = defaults.tts_engine
 
+        stt_audio_source = data.get("stt_audio_source", defaults.stt_audio_source)
+        if (
+            not isinstance(stt_audio_source, str)
+            or stt_audio_source not in _VALID_STT_AUDIO_SOURCES
+        ):
+            stt_audio_source = defaults.stt_audio_source
+
+        raw_device_name = data.get("stt_device_name", defaults.stt_device_name)
+        stt_device_name = (
+            raw_device_name.strip() if isinstance(raw_device_name, str) else ""
+        )
+
         replace_on_paste = data.get("replace_on_paste", defaults.replace_on_paste)
         hotkey_auto_paste = data.get("hotkey_auto_paste", defaults.hotkey_auto_paste)
         translation_provider = data.get(
@@ -116,6 +131,9 @@ class SettingsStore:
             translation_provider = defaults.translation_provider
         auto_speak_translation = data.get(
             "auto_speak_translation", defaults.auto_speak_translation
+        )
+        history_logging_enabled = data.get(
+            "history_logging_enabled", defaults.history_logging_enabled
         )
 
         return OverlaySettings(
@@ -130,6 +148,8 @@ class SettingsStore:
             en_voice=_clean_str(data.get("en_voice"), defaults.en_voice),
             fr_voice=_clean_str(data.get("fr_voice"), defaults.fr_voice),
             whisper_model=_clean_str(data.get("whisper_model"), defaults.whisper_model),
+            stt_audio_source=stt_audio_source,
+            stt_device_name=stt_device_name,
             auto_stt_delay_seconds=_clamp_int(
                 data.get("auto_stt_delay_seconds"),
                 defaults.auto_stt_delay_seconds,
@@ -138,9 +158,6 @@ class SettingsStore:
             ),
             font_size_compact=_clamp_int(
                 data.get("font_size_compact"), defaults.font_size_compact, 12, 48
-            ),
-            font_size_fullscreen=_clamp_int(
-                data.get("font_size_fullscreen"), defaults.font_size_fullscreen, 14, 64
             ),
             hotkey_auto_paste=(
                 hotkey_auto_paste
@@ -156,6 +173,11 @@ class SettingsStore:
                 auto_speak_translation
                 if isinstance(auto_speak_translation, bool)
                 else defaults.auto_speak_translation
+            ),
+            history_logging_enabled=(
+                history_logging_enabled
+                if isinstance(history_logging_enabled, bool)
+                else defaults.history_logging_enabled
             ),
             window_x=_optional_int(data.get("window_x")),
             window_y=_optional_int(data.get("window_y")),

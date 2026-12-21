@@ -37,13 +37,13 @@ class LanguageMode(str, Enum):
 
 
 def format_language_badge(mode: LanguageMode, detected: DetectedLanguage) -> str:
-    """Format the top-left language pill label."""
+    """Format the compact top-left voice language pill label."""
     if mode == LanguageMode.EN_CA:
-        return "English"
+        return "👄 EN"
     if mode == LanguageMode.FR_CA:
-        return "Français (CA)"
-    short = "FR-CA" if detected == "fr-CA" else "EN"
-    return f"Auto · {short}"
+        return "👄 FR"
+    short = "FR" if detected == "fr-CA" else "EN"
+    return f"👄 Auto · {short}"
 
 
 def language_mode_to_stt_code(mode: LanguageMode) -> str | None:
@@ -92,5 +92,5 @@ class OverlaySnapshot:
         if self.status_notice:
             return self.status_notice
         if self.stt_loading:
-            return "Loading voice model…"
+            return "Model loading…"
         return self.language_badge_text

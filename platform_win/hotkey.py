@@ -18,6 +18,39 @@ MOD_SHIFT = 0x0004
 MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
+SW_RESTORE = 9
+
+
+def force_foreground_window(hwnd: int) -> bool:
+    """Bring a top-level Win32 window to the foreground reliably on hotkey summon."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    if QGuiApplication.platformName().lower() == "offscreen":
+        return False
+
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd_int = int(hwnd)
+        if user32.IsIconic(hwnd_int):
+            user32.ShowWindow(hwnd_int, SW_RESTORE)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+
+        attached = False
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd_int)
+            ok = bool(user32.SetForegroundWindow(hwnd_int))
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return ok
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class _MSG(ctypes.Structure):

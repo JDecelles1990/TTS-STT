@@ -14,6 +14,7 @@ class _PendingUtterance:
     language: str
     rate: float
     voice: str | None
+    base_offset: int = 0
 
 
 class DualTTSManager(TTSProvider):
@@ -64,6 +65,11 @@ class DualTTSManager(TTSProvider):
     def fallback_active(self) -> bool:
         return self._fallback_active
 
+    @property
+    def engine_name(self) -> str:
+        """Return canonical engine identifier for the currently routed TTS provider."""
+        return self._current_provider().engine_name
+
     def set_fallback_callback(
         self,
         callback: Callable[[bool, str], None] | None,
@@ -71,11 +77,22 @@ class DualTTSManager(TTSProvider):
         """Register callback invoked when neural TTS automatically falls back offline."""
         self._on_fallback_changed = callback
 
-    def set_engine(self, engine: str) -> None:
+    def set_engine(self, engine: str, *, restart_active: bool = False) -> None:
         """Switch preferred engine between 'neural' and 'offline'."""
-        self._preferred_engine = "offline" if engine == "offline" else "neural"
-        if self._preferred_engine == "neural" and self._fallback_active:
+        normalized = "offline" if engine == "offline" else "neural"
+        self._preferred_engine = normalized
+        if normalized == "neural" and self._fallback_active:
             self._set_fallback_state(False, "")
+        if restart_active and self._pending is not None and self.is_speaking():
+            pending = self._pending
+            self.stop()
+            self.speak(
+                pending.text,
+                language=pending.language,
+                rate=pending.rate,
+                voice=pending.voice,
+                base_offset=pending.base_offset,
+            )
 
     def set_voices(self, en_voice: str, fr_voice: str) -> None:
         """Forward voice selection to providers that expose set_voices()."""
@@ -88,26 +105,41 @@ class DualTTSManager(TTSProvider):
         language: str,
         rate: float = 1.0,
         voice: str | None = None,
+        base_offset: int = 0,
     ) -> None:
         if not text or not text.strip():
             return
 
+        resolved_offset = max(0, int(base_offset))
         self.stop()
         self._pending = _PendingUtterance(
             text=text,
             language=language,
             rate=rate,
             voice=voice,
+            base_offset=resolved_offset,
         )
 
         if self._preferred_engine == "offline":
             self._active_engine = "offline"
             self._set_fallback_state(False, "")
-            self._fallback.speak(text, language=language, rate=rate, voice=None)
+            self._fallback.speak(
+                text,
+                language=language,
+                rate=rate,
+                voice=None,
+                base_offset=resolved_offset,
+            )
         else:
             self._active_engine = "neural"
             self._set_fallback_state(False, "")
-            self._primary.speak(text, language=language, rate=rate, voice=voice)
+            self._primary.speak(
+                text,
+                language=language,
+                rate=rate,
+                voice=voice,
+                base_offset=resolved_offset,
+            )
 
     def pause(self) -> None:
         self._current_provider().pause()
@@ -164,6 +196,7 @@ class DualTTSManager(TTSProvider):
             language=pending.language,
             rate=pending.rate,
             voice=None,
+            base_offset=pending.base_offset,
         )
 
     def _on_fallback_started(self) -> None:

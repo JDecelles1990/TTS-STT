@@ -23,6 +23,11 @@ class TTSProvider(ABC):
     def __init__(self) -> None:
         self._callbacks = TTSCallbacks()
 
+    @property
+    def engine_name(self) -> str:
+        """Canonical engine identifier used for history logging."""
+        return "edge-tts"
+
     def set_callbacks(self, callbacks: TTSCallbacks) -> None:
         """Register lifecycle and word-boundary callbacks."""
         self._callbacks = callbacks
@@ -34,6 +39,7 @@ class TTSProvider(ABC):
         language: str,
         rate: float = 1.0,
         voice: str | None = None,
+        base_offset: int = 0,
     ) -> None:
         """Synthesize and play text asynchronously."""
 

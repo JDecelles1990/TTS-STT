@@ -13,6 +13,8 @@ class STTCallbacks:
 
     on_started: Callable[[], None] | None = None
     on_loading: Callable[[bool], None] | None = None
+    on_status: Callable[[str], None] | None = None
+    on_level: Callable[[float], None] | None = None
     on_transcript: Callable[[str, bool, str | None], None] | None = None
     on_stopped: Callable[[], None] | None = None
     on_error: Callable[[str], None] | None = None
@@ -23,6 +25,11 @@ class STTProvider(ABC):
 
     def __init__(self) -> None:
         self._callbacks = STTCallbacks()
+
+    @property
+    def engine_name(self) -> str:
+        """Canonical engine identifier used for history logging."""
+        return "faster-whisper"
 
     def set_callbacks(self, callbacks: STTCallbacks) -> None:
         """Register lifecycle and transcript callbacks."""

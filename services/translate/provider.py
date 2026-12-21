@@ -15,6 +15,8 @@ import urllib.request
 
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 from deep_translator.exceptions import RequestError, TooManyRequests
+import requests
+from requests.adapters import HTTPAdapter
 
 from services.credentials import (
     AZURE_TRANSLATOR_KEY,
@@ -30,6 +32,7 @@ __all__ = [
     "MockTranslatorProvider",
     "TranslationManager",
     "TranslatorProvider",
+    "is_untranslated_echo",
 ]
 
 logger = logging.getLogger(__name__)
@@ -37,7 +40,33 @@ logger = logging.getLogger(__name__)
 _MAX_GOOGLE_CHUNK_CHARS = 4500
 _MAX_MYMEMORY_CHUNK_CHARS = 450
 _DEFAULT_GOOGLE_COOLDOWN_S = 600.0
-_HTTP_TIMEOUT_S = 10.0
+_HTTP_TIMEOUT_S = 5.0
+
+
+class _TimeoutHTTPAdapter(HTTPAdapter):
+    """Requests HTTPAdapter enforcing a bounded default timeout."""
+
+    def __init__(self, timeout_s: float = _HTTP_TIMEOUT_S, **kwargs: Any) -> None:
+        self._timeout_s = timeout_s
+        super().__init__(**kwargs)
+
+    def send(self, request, *args: Any, **kwargs: Any):  # type: ignore[override]
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout_s
+        return super().send(request, *args, **kwargs)
+
+
+class _UntranslatedEchoError(RuntimeError):
+    """Raised internally when a provider echoes the input text unchanged."""
+
+
+def is_untranslated_echo(source_text: str, translated_text: str) -> bool:
+    """Return True when lexical input (>3 chars) is returned unchanged ignoring case/whitespace."""
+    src = source_text.strip()
+    dst = translated_text.strip()
+    if len(src) <= 3 or not any(ch.isalpha() for ch in src):
+        return False
+    return dst.casefold() == src.casefold()
 
 
 def _to_google_code(lang: str) -> str:
@@ -49,13 +78,30 @@ def _to_google_code(lang: str) -> str:
     return lowered or "auto"
 
 
-def _to_mymemory_code(lang: str) -> str:
-    lowered = lang.strip().lower()
-    if lowered.startswith("fr"):
+def _to_mymemory_code(
+    lang: str,
+    supported: dict[str, str] | None = None,
+) -> str:
+    lowered = lang.strip().lower().replace("_", "-")
+    want_french = lowered.startswith("fr")
+    candidates = (
+        ("fr-ca", "fr-fr", "fr-be", "fr-ch", "french canada", "french")
+        if want_french
+        else ("en-ca", "en-us", "en-gb", "english canada", "english us", "english")
+    )
+    if supported:
+        by_lower_value = {str(v).strip().lower(): str(v).strip() for v in supported.values() if v}
+        by_lower_key = {str(k).strip().lower(): str(v).strip() for k, v in supported.items() if k and v}
+        for cand in candidates:
+            if cand in by_lower_value:
+                return by_lower_value[cand]
+            if cand in by_lower_key:
+                return by_lower_key[cand]
+    if want_french:
         return "fr-CA"
     if lowered.startswith("en"):
         return "en-CA"
-    return lowered or "en-CA"
+    return lang.strip() or "en-CA"
 
 
 def _to_azure_target_code(lang: str) -> str:
@@ -107,6 +153,7 @@ class DeepTranslatorProvider(TranslatorProvider):
         google_factory: Callable[[str, str], Any] | None = None,
         mymemory_factory: Callable[[str, str], Any] | None = None,
         google_cooldown_s: float = _DEFAULT_GOOGLE_COOLDOWN_S,
+        timeout_s: float = _HTTP_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._google_factory = google_factory or (
@@ -116,16 +163,46 @@ class DeepTranslatorProvider(TranslatorProvider):
             lambda src, dst: MyMemoryTranslator(source=src, target=dst)
         )
         self._google_cooldown_s = google_cooldown_s
+        self._timeout_s = timeout_s
         self._clock = clock
         self._lock = threading.Lock()
         self._google_cache: dict[tuple[str, str], Any] = {}
+        self._mymemory_cache: dict[tuple[str, str], Any] = {}
+        self._mymemory_supported: dict[str, str] | None = None
+        self._mymemory_supported_checked = False
         self._google_blocked_until: float = float("-inf")
+        self._last_provider_name: str = "google_free"
+
+        self._session = requests.Session()
+        adapter = _TimeoutHTTPAdapter(
+            timeout_s=timeout_s,
+            pool_connections=4,
+            pool_maxsize=8,
+        )
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+
+    @property
+    def http_session(self) -> requests.Session:
+        """Persistent HTTP keep-alive session configured with short timeouts."""
+        return self._session
+
+    @property
+    def last_provider_name(self) -> str:
+        """Return actual provider used on the most recent translation ('google_free' or 'mymemory')."""
+        with self._lock:
+            return self._last_provider_name
+
+    def close(self) -> None:
+        """Close the persistent keep-alive HTTP session."""
+        self._session.close()
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
         if not text or not text.strip():
             return ""
 
         last_exc: Exception | None = None
+        saw_echo = False
         with self._lock:
             can_try_google = self._clock() >= self._google_blocked_until
 
@@ -133,7 +210,15 @@ class DeepTranslatorProvider(TranslatorProvider):
             try:
                 google_result = self._translate_via_google(text, source_lang, target_lang)
                 if google_result:
+                    with self._lock:
+                        self._last_provider_name = "google_free"
                     return google_result
+            except _UntranslatedEchoError as exc:
+                saw_echo = True
+                last_exc = exc
+                logger.warning(
+                    "GoogleTranslator returned untranslated echo; falling back to MyMemory"
+                )
             except (TooManyRequests, RequestError) as exc:
                 with self._lock:
                     self._google_blocked_until = self._clock() + self._google_cooldown_s
@@ -150,9 +235,19 @@ class DeepTranslatorProvider(TranslatorProvider):
             mymemory_result = self._translate_via_mymemory(text, source_lang, target_lang)
             if not mymemory_result:
                 raise RuntimeError("Translation offline")
+            with self._lock:
+                self._last_provider_name = "mymemory"
             return mymemory_result
+        except _UntranslatedEchoError as exc:
+            logger.warning("MyMemoryTranslator returned untranslated echo")
+            raise RuntimeError("Translation failed (unchanged)") from exc
         except Exception as exc:  # noqa: BLE001
-            raise RuntimeError("Translation offline") from (exc if last_exc is None else last_exc)
+            logger.warning("MyMemoryTranslator failed: %s", exc)
+            if saw_echo:
+                raise RuntimeError("Translation failed (unchanged)") from exc
+            raise RuntimeError("Translation offline") from (
+                exc if last_exc is None else last_exc
+            )
 
     def _get_google_translator(self, src: str, dst: str) -> Any:
         key = (src, dst)
@@ -163,11 +258,45 @@ class DeepTranslatorProvider(TranslatorProvider):
                 self._google_cache[key] = cached
             return cached
 
+    def _get_mymemory_supported(self) -> dict[str, str] | None:
+        with self._lock:
+            if self._mymemory_supported_checked:
+                return self._mymemory_supported
+            self._mymemory_supported_checked = True
+            existing = next(iter(self._mymemory_cache.values()), None)
+
+        supported: dict[str, str] | None = None
+        try:
+            probe = existing or self._mymemory_factory("en-CA", "fr-CA")
+            if existing is None:
+                with self._lock:
+                    self._mymemory_cache.setdefault(("en-CA", "fr-CA"), probe)
+            getter = getattr(probe, "get_supported_languages", None)
+            if callable(getter):
+                raw = getter(as_dict=True)
+                if isinstance(raw, dict):
+                    supported = {str(k): str(v) for k, v in raw.items()}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not query MyMemory supported locales: %s", exc)
+            supported = None
+
+        with self._lock:
+            self._mymemory_supported = supported
+        return supported
+
+    def _get_mymemory_translator(self, src: str, dst: str) -> Any:
+        key = (src, dst)
+        with self._lock:
+            cached = self._mymemory_cache.get(key)
+            if cached is None:
+                cached = self._mymemory_factory(src, dst)
+                self._mymemory_cache[key] = cached
+            return cached
+
     def _translate_via_google(self, text: str, source_lang: str, target_lang: str) -> str:
-        translator = self._get_google_translator(
-            _to_google_code(source_lang),
-            _to_google_code(target_lang),
-        )
+        src_code = _to_google_code(source_lang)
+        dst_code = _to_google_code(target_lang)
+        translator = self._get_google_translator(src_code, dst_code)
         pieces = [
             html.unescape(str(translator.translate(chunk) or "")).strip()
             for chunk in _split_chunks(text, _MAX_GOOGLE_CHUNK_CHARS)
@@ -175,20 +304,25 @@ class DeepTranslatorProvider(TranslatorProvider):
         result = "\n".join(p for p in pieces if p).strip()
         if not result:
             raise RuntimeError("Empty Google translation")
-        if len(text.split()) >= 2 and result.lower() == text.strip().lower():
-            raise RuntimeError("Google returned untranslated echo")
+        if is_untranslated_echo(text, result):
+            raise _UntranslatedEchoError("Google returned untranslated echo")
         return result
 
     def _translate_via_mymemory(self, text: str, source_lang: str, target_lang: str) -> str:
-        translator = self._mymemory_factory(
-            _to_mymemory_code(source_lang),
-            _to_mymemory_code(target_lang),
-        )
+        supported = self._get_mymemory_supported()
+        src_code = _to_mymemory_code(source_lang, supported)
+        dst_code = _to_mymemory_code(target_lang, supported)
+        translator = self._get_mymemory_translator(src_code, dst_code)
         pieces = [
             html.unescape(str(translator.translate(chunk) or "")).strip()
             for chunk in _split_chunks(text, _MAX_MYMEMORY_CHUNK_CHARS)
         ]
-        return "\n".join(p for p in pieces if p).strip()
+        result = "\n".join(p for p in pieces if p).strip()
+        if not result:
+            raise RuntimeError("Empty MyMemory translation")
+        if is_untranslated_echo(text, result):
+            raise _UntranslatedEchoError("MyMemory returned untranslated echo")
+        return result
 
 
 class AzureTranslatorProvider(TranslatorProvider):
@@ -239,8 +373,10 @@ class AzureTranslatorProvider(TranslatorProvider):
             with self._urlopen(request, timeout=self._timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            logger.warning("Azure translation HTTP error: %s", exc.code)
             raise RuntimeError(f"Azure translation error ({exc.code})") from exc
         except Exception as exc:  # noqa: BLE001
+            logger.warning("Azure translation request failed: %s", exc)
             raise RuntimeError("Azure translation offline") from exc
 
         if not isinstance(data, list) or not data:
@@ -256,6 +392,9 @@ class AzureTranslatorProvider(TranslatorProvider):
         result = "\n".join(translated_parts).strip()
         if not result:
             raise RuntimeError("Azure translation empty")
+        if is_untranslated_echo(text, result):
+            logger.warning("Azure Translator returned untranslated echo")
+            raise RuntimeError("Translation failed (unchanged)")
         return result
 
 
@@ -302,8 +441,10 @@ class GoogleCloudTranslatorProvider(TranslatorProvider):
             with self._urlopen(request, timeout=self._timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            logger.warning("Google Cloud translation HTTP error: %s", exc.code)
             raise RuntimeError(f"Google Cloud error ({exc.code})") from exc
         except Exception as exc:  # noqa: BLE001
+            logger.warning("Google Cloud translation request failed: %s", exc)
             raise RuntimeError("Google Cloud translation offline") from exc
 
         translations = (
@@ -322,6 +463,9 @@ class GoogleCloudTranslatorProvider(TranslatorProvider):
         result = "\n".join(p for p in pieces if p).strip()
         if not result:
             raise RuntimeError("Google Cloud translation empty")
+        if is_untranslated_echo(text, result):
+            logger.warning("Google Cloud Translator returned untranslated echo")
+            raise RuntimeError("Translation failed (unchanged)")
         return result
 
 
@@ -337,6 +481,7 @@ class TranslationManager(TranslatorProvider):
         google_free_provider: TranslatorProvider | None = None,
         azure_urlopen: Callable[..., Any] | None = None,
         google_cloud_urlopen: Callable[..., Any] | None = None,
+        history_store: Any | None = None,
     ) -> None:
         self._credential_store = credential_store
         self._lock = threading.Lock()
@@ -345,11 +490,19 @@ class TranslationManager(TranslatorProvider):
         self._google_free = google_free_provider or DeepTranslatorProvider()
         self._azure_urlopen = azure_urlopen
         self._google_cloud_urlopen = google_cloud_urlopen
+        self._history_store = history_store
+        self._last_provider_name: str = provider_id
 
     @property
     def provider_id(self) -> str:
         with self._lock:
             return self._provider_id
+
+    @property
+    def last_provider_name(self) -> str:
+        """Return the concrete provider used on the most recent translation."""
+        with self._lock:
+            return self._last_provider_name
 
     @property
     def azure_region(self) -> str:
@@ -362,7 +515,14 @@ class TranslationManager(TranslatorProvider):
             self._provider_id = provider_id
             self._azure_region = azure_region.strip() or "canadacentral"
 
-    def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+    def translate(
+        self,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+        *,
+        force_refresh: bool = False,
+    ) -> str:
         if not text or not text.strip():
             return ""
 
@@ -373,6 +533,18 @@ class TranslationManager(TranslatorProvider):
         if provider_id == "disabled":
             raise RuntimeError("Translation disabled")
 
+        if not force_refresh and self._history_store is not None:
+            cached = self._history_store.lookup_cached_translation(
+                text,
+                source_lang,
+                target_lang,
+            )
+            if cached is not None:
+                cached_text, cached_provider = cached
+                with self._lock:
+                    self._last_provider_name = cached_provider
+                return cached_text
+
         if provider_id == "azure":
             api_key = self._credential_store.get_key(AZURE_TRANSLATOR_KEY)
             if not api_key:
@@ -382,7 +554,10 @@ class TranslationManager(TranslatorProvider):
                 azure_region,
                 urlopen=self._azure_urlopen,
             )
-            return azure.translate(text, source_lang, target_lang)
+            result = azure.translate(text, source_lang, target_lang)
+            with self._lock:
+                self._last_provider_name = "azure"
+            return result
 
         if provider_id == "google_cloud":
             api_key = self._credential_store.get_key(GOOGLE_CLOUD_TRANSLATE_KEY)
@@ -392,6 +567,13 @@ class TranslationManager(TranslatorProvider):
                 api_key,
                 urlopen=self._google_cloud_urlopen,
             )
-            return gcloud.translate(text, source_lang, target_lang)
+            result = gcloud.translate(text, source_lang, target_lang)
+            with self._lock:
+                self._last_provider_name = "google_cloud"
+            return result
 
-        return self._google_free.translate(text, source_lang, target_lang)
+        result = self._google_free.translate(text, source_lang, target_lang)
+        actual = getattr(self._google_free, "last_provider_name", "google_free")
+        with self._lock:
+            self._last_provider_name = actual
+        return result

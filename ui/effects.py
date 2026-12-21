@@ -276,16 +276,13 @@ class IridescentBackdropController:
         rect: QRect,
         corner_radius: float,
         *,
-        is_fullscreen: bool = False,
         halo_margin: float = NEON_HALO_MARGIN,
     ) -> None:
         """Paint shimmering outer neon halo, obsidian frosted glass, aurora orbs, spotlight, and ripples."""
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        w = float(max(1, rect.width()))
-        h = float(max(1, rect.height()))
-        margin = 0.0 if is_fullscreen else max(0.0, float(halo_margin))
+        margin = max(0.0, float(halo_margin))
         bounds = (
             QRectF(rect).adjusted(margin, margin, -margin, -margin)
             if margin > 0.0
@@ -303,7 +300,7 @@ class IridescentBackdropController:
         scale_alpha = pal.intensity * breath
 
         # 0) Outer feathered shimmering neon lights bloom halo (in the transparent gutter!)
-        if not is_fullscreen and margin >= 2.0:
+        if margin >= 2.0:
             self._paint_neon_box_glow(
                 painter,
                 clip_path,
@@ -412,7 +409,6 @@ class IridescentBackdropController:
             pal,
             shimmer_pulse,
             outer_only=False,
-            is_fullscreen=is_fullscreen,
         )
 
         painter.restore()
@@ -442,7 +438,6 @@ class IridescentBackdropController:
         shimmer_pulse: float,
         *,
         outer_only: bool,
-        is_fullscreen: bool = False,
     ) -> None:
         hover_boost = 1.0 + 0.24 * self._hover_alpha
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -464,7 +459,7 @@ class IridescentBackdropController:
             return
 
         # Crisp neon tube spine + inner glow
-        tube_width = 2.0 if not is_fullscreen else 2.2
+        tube_width = 2.0
         tube_grad = self._make_conical_rim(
             bounds,
             pal.rim_colors,
@@ -491,22 +486,21 @@ class IridescentBackdropController:
         painter.drawPath(border_path)
 
         # Extra bright outer shimmer comet sparks racing along the neon line
-        if not is_fullscreen:
-            comet = QConicalGradient(bounds.center(), self._shimmer_angle)
-            comet.setColorAt(0.00, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.06, QColor(0, 245, 255, int(115 * shimmer_pulse)))
-            comet.setColorAt(0.09, QColor(255, 255, 255, int(170 * shimmer_pulse)))
-            comet.setColorAt(0.13, QColor(255, 70, 210, int(95 * shimmer_pulse)))
-            comet.setColorAt(0.20, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.54, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.58, QColor(255, 255, 255, int(130 * shimmer_pulse)))
-            comet.setColorAt(0.63, QColor(0, 245, 255, 0))
-            comet.setColorAt(1.00, QColor(255, 255, 255, 0))
-            painter.setPen(QPen(comet, 5.2))
-            painter.drawPath(border_path)
+        comet = QConicalGradient(bounds.center(), self._shimmer_angle)
+        comet.setColorAt(0.00, QColor(255, 255, 255, 0))
+        comet.setColorAt(0.06, QColor(0, 245, 255, int(115 * shimmer_pulse)))
+        comet.setColorAt(0.09, QColor(255, 255, 255, int(170 * shimmer_pulse)))
+        comet.setColorAt(0.13, QColor(255, 70, 210, int(95 * shimmer_pulse)))
+        comet.setColorAt(0.20, QColor(255, 255, 255, 0))
+        comet.setColorAt(0.54, QColor(255, 255, 255, 0))
+        comet.setColorAt(0.58, QColor(255, 255, 255, int(130 * shimmer_pulse)))
+        comet.setColorAt(0.63, QColor(0, 245, 255, 0))
+        comet.setColorAt(1.00, QColor(255, 255, 255, 0))
+        painter.setPen(QPen(comet, 5.2))
+        painter.drawPath(border_path)
 
         # Magnetic mouse-hover edge glow hotspot
-        if self._hover_alpha > 0.05 and self._has_cursor_pos and not is_fullscreen:
+        if self._hover_alpha > 0.05 and self._has_cursor_pos:
             edge_spot = QRadialGradient(self._smooth_cursor, 145.0)
             edge_spot.setColorAt(0.0, QColor(255, 255, 255, int(215 * self._hover_alpha)))
             edge_spot.setColorAt(0.45, QColor(0, 240, 255, int(125 * self._hover_alpha)))
@@ -766,18 +760,29 @@ class IridescentLanguagePill(InteractiveGlassButton):
     """Top-left rounded pill with crisp white/prismatic border and glowing pulsing mic beacon."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("Auto · EN", variant="pill", parent=parent)
+        super().__init__("👄 Auto · EN", variant="pill", parent=parent)
         self.setObjectName("LanguagePill")
         self._listening = False
         self._translating = False
         self._pulse_phase = 0.0
+        self._audio_level = 0.0
         self.setMinimumHeight(28)
 
     def set_listening(self, listening: bool) -> None:
         if self._listening != listening:
             self._listening = listening
+            if not listening:
+                self._audio_level = 0.0
             self.updateGeometry()
             self.update()
+
+    def set_audio_level(self, level: float) -> None:
+        """Modulate the listening indicator halo with live RMS input level (0.0..1.0)."""
+        clamped = max(0.0, min(1.0, float(level)))
+        if abs(self._audio_level - clamped) > 0.02:
+            self._audio_level = clamped
+            if self._listening:
+                self.update()
 
     def set_translating(self, translating: bool) -> None:
         if self._translating != translating:
@@ -841,18 +846,23 @@ class IridescentLanguagePill(InteractiveGlassButton):
         text_rect = QRectF(rect)
         if self._listening:
             pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+            energy = self._audio_level
             center = QPointF(rect.left() + 13.0, rect.center().y())
 
-            halo = QRadialGradient(center, 9.0 + 3.0 * pulse)
-            halo.setColorAt(0.0, QColor(52, 211, 153, int(155 * (0.65 + 0.35 * pulse))))
+            halo_r = 9.0 + 3.0 * pulse + 4.5 * energy
+            halo = QRadialGradient(center, halo_r)
+            halo.setColorAt(
+                0.0,
+                QColor(52, 211, 153, min(255, int((155 + 85 * energy) * (0.65 + 0.35 * pulse)))),
+            )
             halo.setColorAt(1.0, QColor(52, 211, 153, 0))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(halo)
-            painter.drawEllipse(center, 9.0 + 3.0 * pulse, 9.0 + 3.0 * pulse)
+            painter.drawEllipse(center, halo_r, halo_r)
 
-            core_col = lerp_color(QColor(52, 211, 153, 255), QColor(167, 243, 208, 255), pulse)
+            core_col = lerp_color(QColor(52, 211, 153, 255), QColor(167, 243, 208, 255), max(pulse, energy))
             painter.setBrush(core_col)
-            painter.drawEllipse(center, 3.3, 3.3)
+            painter.drawEllipse(center, 3.2 + 0.9 * energy, 3.2 + 0.9 * energy)
             text_rect.setLeft(rect.left() + 16.0)
 
         painter.setPen(QColor("#FFFFFF"))

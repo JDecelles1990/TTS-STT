@@ -8,6 +8,11 @@ from abc import ABC, abstractmethod
 class TranslatorProvider(ABC):
     """Abstract base class for EN <-> FR text translation."""
 
+    @property
+    def provider_name(self) -> str:
+        """Canonical provider identifier used for history logging."""
+        return "unknown"
+
     @abstractmethod
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
         """Translate text from source_lang ('en-CA'/'en') to target_lang ('fr-CA'/'fr')."""
@@ -25,6 +30,10 @@ class MockTranslatorProvider(TranslatorProvider):
         self.translations = translations or {}
         self.error = error
         self.calls: list[tuple[str, str, str]] = []
+
+    @property
+    def provider_name(self) -> str:
+        return "mock"
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
         self.calls.append((text, source_lang, target_lang))

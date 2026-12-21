@@ -4,7 +4,7 @@ Lightweight bilingual (**English** + **Français canadien**) desktop voice overl
 
 ## Features
 
-- **Shimmering Neon Glass Overlay:** Frameless always-on-top (`Qt.WindowStaysOnTopHint`) translucent window (`12px` compact / `0px` fullscreen) with animated aurora backdrop, outer shimmering neon halo, magnetic hover spotlight, click ripples, and smooth summon/hide/fullscreen transitions.
+- **Shimmering Neon Glass Overlay:** Frameless always-on-top (`Qt.WindowStaysOnTopHint`) translucent floating window (`12px` rounded corners) with animated aurora backdrop, outer shimmering neon halo, magnetic hover spotlight, click ripples, and smooth summon/hide transitions.
 - **Strict 4-State Controller (`core/overlay_state.py`):**
   - Enforces mutual exclusion so microphone capture (`STTProvider`) and speech playback (`TTSProvider`) never run simultaneously.
   - **Configurable Auto-STT:** Opening empty starts a customizable countdown (default `5s`, configurable `1–60s` in Settings) before opening live dictation.
@@ -50,7 +50,6 @@ Run in offline demo mode (no network or microphone required):
 - `Ctrl+Shift+Space`: Summon/toggle overlay (or auto-speak clipboard when enabled in Settings)
 - `Ctrl+V`: Paste plain text and read aloud
 - `Ctrl+Space`: Play / Pause speech
-- `F11`: Toggle fullscreen
 - `Esc`: Stop audio/mic and hide to system tray
 - `Ctrl+=` / `Ctrl+-`: Adjust reading font size
 

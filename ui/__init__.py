@@ -10,7 +10,8 @@ from ui.effects import (
 from ui.overlay_window import OverlayWindow
 from ui.qt_bridge import OverlayQtBridge, QTimerDriver
 from ui.reading_editor import ReadingEditor
-from ui.tray_manager import SettingsDialog, TrayManager
+from ui.settings_page import SettingsPage
+from ui.tray_manager import TrayManager
 
 __all__ = [
     "CountdownBar",
@@ -22,6 +23,6 @@ __all__ = [
     "OverlayWindow",
     "QTimerDriver",
     "ReadingEditor",
-    "SettingsDialog",
+    "SettingsPage",
     "TrayManager",
 ]

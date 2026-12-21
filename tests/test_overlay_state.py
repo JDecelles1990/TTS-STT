@@ -337,16 +337,17 @@ def test_language_cycling_speed_play_pause_and_copy() -> None:
     # Language cycling while listening updates STT lock
     s1 = ctrl.cycle_language_mode()
     assert s1.language_mode == LanguageMode.EN_CA
-    assert s1.language_badge_text == "English"
+    assert s1.language_badge_text == "👄 EN"
     assert stt.current_language == "en"
 
     s2 = ctrl.cycle_language_mode()
     assert s2.language_mode == LanguageMode.FR_CA
-    assert s2.language_badge_text == "Français (CA)"
+    assert s2.language_badge_text == "👄 FR"
     assert stt.current_language == "fr"
 
     s3 = ctrl.cycle_language_mode()
     assert s3.language_mode == LanguageMode.AUTO
+    assert s3.language_badge_text == "👄 Auto · EN"
     assert stt.current_language is None
 
     # Copy does not alter STT state or trigger click-to-clear

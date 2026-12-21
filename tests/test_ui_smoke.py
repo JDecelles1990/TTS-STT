@@ -61,8 +61,11 @@ def test_settings_store_roundtrip_and_corrupt_fallback(tmp_path: Path) -> None:
     defaults = store.load()
     assert defaults.replace_on_paste is True
     assert defaults.speed == 1.0
+    assert defaults.language_mode == "auto"
     assert defaults.en_voice == "en-CA-ClaraNeural"
     assert defaults.fr_voice == "fr-CA-SylvieNeural"
+    assert defaults.whisper_model == "base.en"
+    assert defaults.stt_audio_source == "system_loopback"
 
     custom = OverlaySettings(
         replace_on_paste=False,
@@ -72,8 +75,9 @@ def test_settings_store_roundtrip_and_corrupt_fallback(tmp_path: Path) -> None:
         en_voice="en-CA-LiamNeural",
         fr_voice="fr-CA-JeanNeural",
         whisper_model="medium",
+        stt_audio_source="microphone",
+        stt_device_name="USB Mic",
         font_size_compact=22,
-        font_size_fullscreen=32,
         hotkey_auto_paste=True,
         window_x=120,
         window_y=80,
@@ -224,7 +228,7 @@ def test_reading_editor_paste_highlight_and_stt_click_retains_focus(
         timer_driver.cleanup()
 
 
-def test_overlay_window_controls_fullscreen_copy_and_offscreen_geometry_fallback(
+def test_overlay_window_controls_copy_and_offscreen_geometry_fallback(
     qapp: QApplication,
     tmp_path: Path,
 ) -> None:
@@ -240,16 +244,19 @@ def test_overlay_window_controls_fullscreen_copy_and_offscreen_geometry_fallback
         primary = QGuiApplication.primaryScreen()
         assert primary is not None
         assert win.geometry().intersects(primary.availableGeometry())
+        assert not hasattr(win, "fullscreen_btn")
+        assert not hasattr(win, "toggle_fullscreen")
 
         # Top-bar controls must never steal focus from ReadingEditor
         for btn in (
             win.language_pill,
+            win.translate_btn,
             win.copy_btn,
             win.clear_btn,
             win.speed_btn,
             win.play_pause_btn,
             win.engine_btn,
-            win.fullscreen_btn,
+            win.settings_btn,
             win.close_btn,
         ):
             assert btn.focusPolicy() == Qt.FocusPolicy.NoFocus
@@ -262,21 +269,12 @@ def test_overlay_window_controls_fullscreen_copy_and_offscreen_geometry_fallback
         # Cycle language pill
         win.language_pill.click()
         _pump_events()
-        assert win.language_pill.text() == "English"
+        assert win.language_pill.text() == "👄 EN"
 
         # Cycle speed pill
         win.speed_btn.click()
         _pump_events()
         assert win.speed_btn.text() == "1.25x"
-
-        # Toggle fullscreen
-        win.toggle_fullscreen()
-        _pump_events()
-        assert win.is_fullscreen is True
-        assert win.editor.font_size_px == 28
-        win.toggle_fullscreen()
-        _pump_events()
-        assert win.is_fullscreen is False
         assert win.editor.font_size_px == 20
 
         # Copy during STT_LISTENING copies text without triggering click-to-clear

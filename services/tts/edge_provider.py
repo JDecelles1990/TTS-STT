@@ -129,9 +129,15 @@ class EdgeTTSProvider(TTSProvider):
 
         self._boundaries: list[tuple[int, int, int]] = []
         self._boundary_idx = 0
+        self._base_offset = 0
         self._active_bytes: QByteArray | None = None
         self._active_buffer: QBuffer | None = None
         self._bridge = _EdgeMediaBridge(self)
+
+    @property
+    def engine_name(self) -> str:
+        """Canonical engine identifier used for history logging."""
+        return "edge-tts"
 
     def set_voices(self, en_voice: str, fr_voice: str) -> None:
         """Update preferred Canadian English and Canadian French voice IDs."""
@@ -144,6 +150,7 @@ class EdgeTTSProvider(TTSProvider):
         language: str,
         rate: float = 1.0,
         voice: str | None = None,
+        base_offset: int = 0,
     ) -> None:
         if not text or not text.strip():
             return
@@ -156,6 +163,7 @@ class EdgeTTSProvider(TTSProvider):
             self._paused = False
             self._boundaries = []
             self._boundary_idx = 0
+            self._base_offset = max(0, int(base_offset))
 
         chosen_voice = voice or (
             self._fr_voice if language.lower().startswith("fr") else self._en_voice
@@ -193,6 +201,7 @@ class EdgeTTSProvider(TTSProvider):
             self._paused = False
             self._boundaries = []
             self._boundary_idx = 0
+            self._base_offset = 0
 
         self._detach_buffer()
 
@@ -304,12 +313,13 @@ class EdgeTTSProvider(TTSProvider):
         with self._lock:
             if not self._speaking:
                 return
+            base_offset = self._base_offset
             while (
                 self._boundary_idx < len(self._boundaries)
                 and self._boundaries[self._boundary_idx][0] <= position_ms
             ):
                 _, offset, length = self._boundaries[self._boundary_idx]
-                to_emit = (offset, length)
+                to_emit = (base_offset + offset, length)
                 self._boundary_idx += 1
         if to_emit is not None and self._callbacks.on_word_boundary is not None:
             self._callbacks.on_word_boundary(to_emit[0], to_emit[1])

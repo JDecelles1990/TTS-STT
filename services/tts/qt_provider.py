@@ -60,6 +60,11 @@ class QtOfflineTTSProvider(TTSProvider):
         engines = QTextToSpeech.availableEngines()
         if "winrt" in engines:
             self._engine = QTextToSpeech("winrt", parent)
+            if not self._engine.availableVoices() and "sapi" in engines:
+                sapi_engine = QTextToSpeech("sapi", parent)
+                if sapi_engine.availableVoices():
+                    self._engine.deleteLater()
+                    self._engine = sapi_engine
         elif "sapi" in engines:
             self._engine = QTextToSpeech("sapi", parent)
         else:
@@ -68,9 +73,28 @@ class QtOfflineTTSProvider(TTSProvider):
         self._speaking = False
         self._paused = False
         self._stop_requested = False
+        self._base_offset = 0
+        self._voices_by_name: dict[str, QVoice] = {}
+        self._voice_cache: dict[str, QVoice | None] = {}
+        self._current_voice_name: str | None = None
 
+        self.refresh_voice_cache()
         self._engine.sayingWord.connect(self._on_saying_word)
         self._engine.stateChanged.connect(self._on_state_changed)
+
+    @property
+    def engine_name(self) -> str:
+        """Canonical engine identifier used for history logging."""
+        return "qt-tts"
+
+    def refresh_voice_cache(self) -> None:
+        """Cache installed system voices and pre-resolve en-CA / fr-CA handles."""
+        voices = list(self._engine.availableVoices())
+        self._voices_by_name = {v.name(): v for v in voices if v.name()}
+        self._voice_cache = {
+            "en-CA": select_best_qt_voice(voices, "en-CA"),
+            "fr-CA": select_best_qt_voice(voices, "fr-CA"),
+        }
 
     def speak(
         self,
@@ -78,27 +102,33 @@ class QtOfflineTTSProvider(TTSProvider):
         language: str,
         rate: float = 1.0,
         voice: str | None = None,
+        base_offset: int = 0,
     ) -> None:
         if not text or not text.strip():
             return
 
         self.stop()
-        voices = self._engine.availableVoices()
-        chosen = None
-        if voice:
-            for item in voices:
-                if item.name() == voice:
-                    chosen = item
-                    break
+        if not self._voices_by_name:
+            self.refresh_voice_cache()
+        if not self._voices_by_name:
+            logger.warning("No Windows offline voice installed")
+            if self._callbacks.on_error is not None:
+                self._callbacks.on_error("No Windows offline voice installed")
+            return
+
+        chosen = self._voices_by_name.get(voice) if voice else None
         if chosen is None:
-            chosen = select_best_qt_voice(voices, language)
-        if chosen is not None:
+            cache_key = "fr-CA" if language.lower().startswith("fr") else "en-CA"
+            chosen = self._voice_cache.get(cache_key)
+        if chosen is not None and chosen.name() != self._current_voice_name:
             self._engine.setVoice(chosen)
+            self._current_voice_name = chosen.name()
 
         self._engine.setRate(_rate_to_qt(rate))
         self._stop_requested = False
         self._speaking = True
         self._paused = False
+        self._base_offset = max(0, int(base_offset))
         if self._callbacks.on_started is not None:
             self._callbacks.on_started()
         self._engine.say(text)
@@ -118,7 +148,10 @@ class QtOfflineTTSProvider(TTSProvider):
             self._stop_requested = True
             self._speaking = False
             self._paused = False
+            self._base_offset = 0
             self._engine.stop()
+        else:
+            self._base_offset = 0
 
     def is_speaking(self) -> bool:
         return self._speaking
@@ -134,7 +167,7 @@ class QtOfflineTTSProvider(TTSProvider):
         length: int,
     ) -> None:
         if self._speaking and self._callbacks.on_word_boundary is not None:
-            self._callbacks.on_word_boundary(int(start), int(length))
+            self._callbacks.on_word_boundary(self._base_offset + int(start), int(length))
 
     def _on_state_changed(self, state: QTextToSpeech.State) -> None:
         if state == QTextToSpeech.State.Paused:

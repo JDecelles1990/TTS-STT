@@ -15,20 +15,32 @@ class SpeakCall:
     language: str
     rate: float
     voice: str | None
+    base_offset: int = 0
 
 
 class MockTTSProvider(TTSProvider):
     """In-memory TTSProvider double with deterministic event logging."""
 
-    def __init__(self, event_log: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        event_log: list[str] | None = None,
+        *,
+        engine_name: str = "edge-tts",
+    ) -> None:
         super().__init__()
         self.event_log = event_log
+        self._engine_name = engine_name
         self.speak_calls: list[SpeakCall] = []
         self.stop_count: int = 0
         self.pause_count: int = 0
         self.resume_count: int = 0
         self._speaking: bool = False
         self._paused: bool = False
+        self._base_offset: int = 0
+
+    @property
+    def engine_name(self) -> str:
+        return self._engine_name
 
     def _record(self, event: str) -> None:
         if self.event_log is not None:
@@ -40,10 +52,21 @@ class MockTTSProvider(TTSProvider):
         language: str,
         rate: float = 1.0,
         voice: str | None = None,
+        base_offset: int = 0,
     ) -> None:
-        self.speak_calls.append(SpeakCall(text=text, language=language, rate=rate, voice=voice))
+        resolved_offset = max(0, int(base_offset))
+        self.speak_calls.append(
+            SpeakCall(
+                text=text,
+                language=language,
+                rate=rate,
+                voice=voice,
+                base_offset=resolved_offset,
+            )
+        )
         self._speaking = True
         self._paused = False
+        self._base_offset = resolved_offset
         self._record("tts.speak")
         if self._callbacks.on_started is not None:
             self._callbacks.on_started()
@@ -64,6 +87,7 @@ class MockTTSProvider(TTSProvider):
         self.stop_count += 1
         self._speaking = False
         self._paused = False
+        self._base_offset = 0
         self._record("tts.stop")
 
     def is_speaking(self) -> bool:
@@ -75,7 +99,7 @@ class MockTTSProvider(TTSProvider):
     def emit_word_boundary(self, char_offset: int, char_length: int) -> None:
         """Simulate a word boundary tick during active playback."""
         if self._speaking and self._callbacks.on_word_boundary is not None:
-            self._callbacks.on_word_boundary(char_offset, char_length)
+            self._callbacks.on_word_boundary(self._base_offset + char_offset, char_length)
 
     def complete(self) -> None:
         """Simulate natural end of TTS playback."""

@@ -25,7 +25,6 @@ from services.tts.manager import DualTTSManager
 from services.tts.mock_provider import MockTTSProvider
 from ui.overlay_window import OverlayWindow
 from ui.qt_bridge import OverlayQtBridge, QTimerDriver
-from ui.tray_manager import SettingsDialog
 
 
 @pytest.fixture(scope="session")
@@ -217,7 +216,7 @@ def test_translate_button_en_to_fr_and_fr_to_en_and_stt_stop(
             and ctrl.snapshot().state == OverlayState.TTS_SPEAKING
         )
         assert ctrl.snapshot().detected_language == "fr-CA"
-        assert win.language_pill.text() == "Auto · FR-CA"
+        assert win.language_pill.text() == "👄 Auto · FR"
         assert tts.speak_calls[-1].language == "fr-CA"
 
         # 2) Translate back FR-CA -> EN-CA and auto-speak EN-CA
@@ -226,7 +225,7 @@ def test_translate_button_en_to_fr_and_fr_to_en_and_stt_stop(
             lambda: win.editor.toPlainText() == "Hello everyone today"
             and ctrl.snapshot().detected_language == "en-CA"
         )
-        assert win.language_pill.text() == "Auto · EN"
+        assert win.language_pill.text() == "👄 Auto · EN"
         assert tts.speak_calls[-1].language == "en-CA"
 
         # 3) Translate during active STT_LISTENING stops STT before speaking translation
@@ -280,29 +279,25 @@ def test_settings_gear_and_play_pause_replay_polish(
 ) -> None:
     translator = MockTranslatorProvider()
     win, ctrl, tts, _stt, bridge, timer_driver = _make_window(tmp_path, translator)
-    opened_dialogs: list[SettingsDialog] = []
-
-    def open_settings() -> None:
-        dlg = SettingsDialog(win._settings, parent=win)
-        dlg.replace_checkbox.setChecked(False)
-        opened_dialogs.append(dlg)
-        updated = dlg.apply_to_settings()
-        win.apply_settings(updated)
-        dlg.close()
-
-    win.settings_requested.connect(open_settings)
     try:
         assert win.settings_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
         assert win.play_pause_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
 
         win.summon(open_controller=True)
         QCoreApplication.processEvents()
+        assert win.stack.currentIndex() == 0
 
-        # Gear button opens shared SettingsDialog flow and applies settings live
+        # Gear button switches inline to Page 1 (SettingsPage) and applies live without dialogs
         win.settings_btn.click()
         QCoreApplication.processEvents()
-        assert len(opened_dialogs) == 1
+        assert win.is_settings_open() is True
+        win.settings_page.replace_checkbox.setChecked(False)
+        QCoreApplication.processEvents()
         assert ctrl.replace_on_paste is False
+
+        win.settings_page.back_btn.click()
+        QCoreApplication.processEvents()
+        assert win.is_settings_open() is False
 
         # Play/Pause swaps clearly across speaking -> paused -> resumed -> finished -> replay
         ctrl.on_paste("Replay test sentence.")
