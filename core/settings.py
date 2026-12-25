@@ -14,7 +14,7 @@ _VALID_LANGUAGE_MODES = frozenset(mode.value for mode in LanguageMode)
 _VALID_ENGINES = frozenset({"neural", "offline"})
 _VALID_STT_AUDIO_SOURCES = frozenset({"system_loopback", "microphone"})
 _VALID_TRANSLATION_PROVIDERS = frozenset(
-    {"google_free", "azure", "google_cloud", "disabled"}
+    {"google_free", "ollama", "azure", "google_cloud", "disabled"}
 )
 
 
@@ -36,6 +36,9 @@ class OverlaySettings:
     hotkey_auto_paste: bool = False
     translation_provider: str = "google_free"
     azure_translator_region: str = "canadacentral"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen3.5:4b"
+    ollama_allow_cloud_fallback: bool = False
     auto_speak_translation: bool = True
     history_logging_enabled: bool = True
     window_x: int | None = None
@@ -129,6 +132,9 @@ class SettingsStore:
             or translation_provider not in _VALID_TRANSLATION_PROVIDERS
         ):
             translation_provider = defaults.translation_provider
+        raw_ollama_fallback = data.get(
+            "ollama_allow_cloud_fallback", defaults.ollama_allow_cloud_fallback
+        )
         auto_speak_translation = data.get(
             "auto_speak_translation", defaults.auto_speak_translation
         )
@@ -168,6 +174,19 @@ class SettingsStore:
             azure_translator_region=_clean_str(
                 data.get("azure_translator_region"),
                 defaults.azure_translator_region,
+            ),
+            ollama_base_url=_clean_str(
+                data.get("ollama_base_url"),
+                defaults.ollama_base_url,
+            ),
+            ollama_model=_clean_str(
+                data.get("ollama_model"),
+                defaults.ollama_model,
+            ),
+            ollama_allow_cloud_fallback=(
+                raw_ollama_fallback
+                if isinstance(raw_ollama_fallback, bool)
+                else defaults.ollama_allow_cloud_fallback
             ),
             auto_speak_translation=(
                 auto_speak_translation

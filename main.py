@@ -245,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
             credential_store=credential_store,
             provider_id=settings.translation_provider,
             azure_region=settings.azure_translator_region,
+            ollama_base_url=settings.ollama_base_url,
+            ollama_model=settings.ollama_model,
+            ollama_allow_cloud_fallback=settings.ollama_allow_cloud_fallback,
             history_store=history_store,
         )
         translator = translation_manager
@@ -268,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         translator=translator,
         credential_store=credential_store,
         history_store=history_store,
+        demo_mode=args.demo,
     )
 
     level_monitor: AudioLevelMonitor | None = None
@@ -345,6 +349,9 @@ def main(argv: list[str] | None = None) -> int:
             translation_manager.configure(
                 updated.translation_provider,
                 updated.azure_translator_region,
+                ollama_base_url=updated.ollama_base_url,
+                ollama_model=updated.ollama_model,
+                ollama_allow_cloud_fallback=updated.ollama_allow_cloud_fallback,
             )
         if level_monitor is not None and overlay.is_settings_open():
             if whisper_stt is not None and not whisper_stt.is_listening():

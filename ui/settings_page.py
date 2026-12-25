@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +28,12 @@ from services.credentials import (
     CredentialStore,
 )
 from services.stt.whisper_provider import AudioDeviceInfo, list_audio_devices
+from services.translate.ollama_provider import (
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL,
+    OllamaHealthStatus,
+    check_ollama_health,
+)
 from ui.styles import SETTINGS_PAGE_QSS
 
 EN_VOICES = ("en-CA-ClaraNeural", "en-CA-LiamNeural")
@@ -39,10 +45,44 @@ STT_AUDIO_SOURCES: tuple[tuple[str, str], ...] = (
 )
 TRANSLATION_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("Google Translate (Free — No Key)", "google_free"),
+    ("Ollama (Local)", "ollama"),
     ("Azure AI Translator (Official F0)", "azure"),
     ("Google Cloud Translation (Official)", "google_cloud"),
     ("Disabled (Offline Only)", "disabled"),
 )
+
+
+class _OllamaHealthCheckThread(QThread):
+    """Non-blocking worker checking local Ollama reachability and model presence."""
+
+    def __init__(
+        self,
+        generation: int,
+        checker: Callable[[str, str], OllamaHealthStatus],
+        base_url: str,
+        model: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.generation = generation
+        self._checker = checker
+        self._base_url = base_url
+        self._model = model
+        self.status = OllamaHealthStatus(
+            reachable=False,
+            model_installed=False,
+            message="Offline — Ollama unreachable",
+        )
+
+    def run(self) -> None:
+        try:
+            self.status = self._checker(self._base_url, self._model)
+        except Exception:  # noqa: BLE001
+            self.status = OllamaHealthStatus(
+                reachable=False,
+                model_installed=False,
+                message="Offline — Ollama unreachable",
+            )
 
 
 class SettingsPage(QWidget):
@@ -56,13 +96,19 @@ class SettingsPage(QWidget):
         settings: OverlaySettings,
         credential_store: CredentialStore | None = None,
         device_lister: Callable[[str], list[AudioDeviceInfo]] | None = None,
+        ollama_health_checker: Callable[[str, str], OllamaHealthStatus] | None = None,
+        demo_mode: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._credential_store = credential_store
         self._device_lister = device_lister or list_audio_devices
+        self._ollama_health_checker = ollama_health_checker or check_ollama_health
+        self._demo_mode = bool(demo_mode)
         self._syncing = False
+        self._health_gen = 0
+        self._active_health_threads: set[_OllamaHealthCheckThread] = set()
 
         self.setObjectName("SettingsPage")
         self.setStyleSheet(SETTINGS_PAGE_QSS)
@@ -177,8 +223,8 @@ class SettingsPage(QWidget):
         voice_form.addRow("", self.hotkey_auto_paste_checkbox)
         body.addWidget(voice_group)
 
-        # 3) Online Translation
-        translation_group = QGroupBox("Online Translation", content)
+        # 3) Translation
+        translation_group = QGroupBox("Translation", content)
         t_layout = QVBoxLayout(translation_group)
         t_form = QFormLayout()
         t_form.setSpacing(7)
@@ -233,6 +279,57 @@ class SettingsPage(QWidget):
         cred_form.addRow("Vault Status:", self.key_status_badge)
 
         t_layout.addWidget(self.credentials_container)
+
+        self.ollama_container = QWidget(translation_group)
+        ollama_form = QFormLayout(self.ollama_container)
+        ollama_form.setContentsMargins(0, 4, 0, 0)
+        ollama_form.setSpacing(6)
+
+        self.ollama_base_url_edit = QLineEdit(self.ollama_container)
+        self.ollama_base_url_edit.setPlaceholderText(DEFAULT_OLLAMA_BASE_URL)
+        self.ollama_base_url_edit.setToolTip(
+            "Local Ollama HTTP endpoint (default: http://127.0.0.1:11434)"
+        )
+        ollama_form.addRow("Base URL:", self.ollama_base_url_edit)
+
+        ollama_model_widget = QWidget(self.ollama_container)
+        ollama_model_row = QHBoxLayout(ollama_model_widget)
+        ollama_model_row.setContentsMargins(0, 0, 0, 0)
+        ollama_model_row.setSpacing(6)
+
+        self.ollama_model_edit = QLineEdit(ollama_model_widget)
+        self.ollama_model_edit.setPlaceholderText(DEFAULT_OLLAMA_MODEL)
+        self.ollama_model_edit.setToolTip(
+            "Installed Ollama model name for local EN/FR-CA translation (e.g. qwen3.5:4b)"
+        )
+        ollama_model_row.addWidget(self.ollama_model_edit, 1)
+
+        self.ollama_test_btn = QPushButton("Test", ollama_model_widget)
+        self.ollama_test_btn.setToolTip(
+            "Ping local Ollama and check if the configured model is installed"
+        )
+        self.ollama_test_btn.clicked.connect(self._on_test_ollama_clicked)
+        ollama_model_row.addWidget(self.ollama_test_btn)
+        ollama_form.addRow("Model:", ollama_model_widget)
+
+        self.ollama_status_label = QLabel(
+            "Local only — not tested",
+            self.ollama_container,
+        )
+        self.ollama_status_label.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.ollama_status_label.setWordWrap(True)
+        ollama_form.addRow("Status:", self.ollama_status_label)
+
+        self.ollama_cloud_fallback_checkbox = QCheckBox(
+            "Allow cloud fallback if Ollama is offline",
+            self.ollama_container,
+        )
+        self.ollama_cloud_fallback_checkbox.setToolTip(
+            "Off by default for privacy: when unchecked, confidential text is never sent to cloud APIs if Ollama fails."
+        )
+        ollama_form.addRow("", self.ollama_cloud_fallback_checkbox)
+
+        t_layout.addWidget(self.ollama_container)
         body.addWidget(translation_group)
         body.addStretch(1)
 
@@ -251,6 +348,11 @@ class SettingsPage(QWidget):
         self.translation_provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.auto_speak_translation_checkbox.toggled.connect(self._on_live_control_changed)
         self.azure_region_edit.editingFinished.connect(self._on_live_control_changed)
+        self.ollama_base_url_edit.editingFinished.connect(self._on_live_control_changed)
+        self.ollama_model_edit.editingFinished.connect(self._on_live_control_changed)
+        self.ollama_cloud_fallback_checkbox.toggled.connect(
+            self._on_live_control_changed
+        )
 
     def sync_from_settings(self, settings: OverlaySettings) -> None:
         """Populate controls from OverlaySettings without triggering live-edit loops."""
@@ -282,6 +384,11 @@ class SettingsPage(QWidget):
                 settings.auto_speak_translation
             )
             self.azure_region_edit.setText(settings.azure_translator_region)
+            self.ollama_base_url_edit.setText(settings.ollama_base_url)
+            self.ollama_model_edit.setText(settings.ollama_model)
+            self.ollama_cloud_fallback_checkbox.setChecked(
+                settings.ollama_allow_cloud_fallback
+            )
             self._sync_translation_fields()
         finally:
             self._syncing = False
@@ -376,10 +483,77 @@ class SettingsPage(QWidget):
         updated = self.apply_to_settings()
         self.settings_changed.emit(updated)
 
+    def cancel_background_checks(self, *, wait_ms: int = 1000) -> None:
+        """Invalidate and optionally join any in-flight Ollama health check threads."""
+        self._health_gen += 1
+        self.ollama_test_btn.setEnabled(True)
+        if wait_ms > 0:
+            for worker in list(self._active_health_threads):
+                if worker.isRunning():
+                    worker.wait(wait_ms)
+
+    def _on_test_ollama_clicked(self) -> None:
+        if self._demo_mode:
+            self.ollama_status_label.setText("Demo mode — live check skipped")
+            self.ollama_status_label.setToolTip(
+                "Live HTTP checks to localhost are disabled in --demo mode."
+            )
+            self.ollama_status_label.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            return
+
+        base_url = (
+            self.ollama_base_url_edit.text().strip().rstrip("/")
+            or DEFAULT_OLLAMA_BASE_URL
+        )
+        model = self.ollama_model_edit.text().strip() or DEFAULT_OLLAMA_MODEL
+        self._health_gen += 1
+        gen = self._health_gen
+        self.ollama_test_btn.setEnabled(False)
+        self.ollama_status_label.setText("Testing…")
+        self.ollama_status_label.setStyleSheet("color: #94A3B8; font-size: 11px;")
+
+        worker = _OllamaHealthCheckThread(
+            gen,
+            self._ollama_health_checker,
+            base_url,
+            model,
+            parent=self,
+        )
+        self._active_health_threads.add(worker)
+        worker.finished.connect(
+            lambda w=worker: self._on_ollama_health_finished(w),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_ollama_health_finished(self, worker: _OllamaHealthCheckThread) -> None:
+        self._active_health_threads.discard(worker)
+        gen = worker.generation
+        status = worker.status
+        worker.deleteLater()
+        if gen != self._health_gen:
+            return
+        self.ollama_test_btn.setEnabled(True)
+        self.ollama_status_label.setText(status.message)
+        self.ollama_status_label.setToolTip(status.message)
+        if status.reachable and status.model_installed:
+            self.ollama_status_label.setStyleSheet(
+                "color: #34D399; font-size: 11px; font-weight: 600;"
+            )
+        elif status.reachable:
+            self.ollama_status_label.setStyleSheet(
+                "color: #FBBF24; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            self.ollama_status_label.setStyleSheet(
+                "color: #FB7185; font-size: 11px; font-weight: 600;"
+            )
+
     def _sync_translation_fields(self) -> None:
         provider_id = self._active_provider_id()
         needs_key = provider_id in ("azure", "google_cloud")
         self.credentials_container.setVisible(needs_key)
+        self.ollama_container.setVisible(provider_id == "ollama")
 
         is_azure = provider_id == "azure"
         self.azure_region_label.setVisible(is_azure)
@@ -442,6 +616,16 @@ class SettingsPage(QWidget):
         self._settings.translation_provider = self._active_provider_id()
         self._settings.azure_translator_region = (
             self.azure_region_edit.text().strip() or "canadacentral"
+        )
+        self._settings.ollama_base_url = (
+            self.ollama_base_url_edit.text().strip().rstrip("/")
+            or DEFAULT_OLLAMA_BASE_URL
+        )
+        self._settings.ollama_model = (
+            self.ollama_model_edit.text().strip() or DEFAULT_OLLAMA_MODEL
+        )
+        self._settings.ollama_allow_cloud_fallback = (
+            self.ollama_cloud_fallback_checkbox.isChecked()
         )
         self._settings.auto_speak_translation = (
             self.auto_speak_translation_checkbox.isChecked()

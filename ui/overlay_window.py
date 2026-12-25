@@ -119,6 +119,7 @@ class OverlayWindow(QWidget):
         device_lister: Callable[[str], list[AudioDeviceInfo]] | None = None,
         history_store: Any | None = None,
         ollama_client: OllamaActionClient | None = None,
+        demo_mode: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -130,6 +131,7 @@ class OverlayWindow(QWidget):
         self._credential_store = credential_store
         self._device_lister = device_lister
         self._history_store = history_store
+        self._demo_mode = bool(demo_mode)
         self._active_history_menu: QMenu | None = None
         self._translation_runner = (
             TranslationRunner(translator, parent=self)
@@ -298,6 +300,7 @@ class OverlayWindow(QWidget):
             self._settings,
             credential_store=self._credential_store,
             device_lister=self._device_lister,
+            demo_mode=self._demo_mode,
             parent=self._stack,
         )
         self._stack.addWidget(self._settings_page)
@@ -864,6 +867,7 @@ class OverlayWindow(QWidget):
     def cancel_background_work(self) -> None:
         """Cancel and join any in-flight background translation or Ollama tasks."""
         self._cancel_translation(wait_ms=1500)
+        self._settings_page.cancel_background_checks(wait_ms=1000)
         self._ollama_controller.cancel_pending(wait_ms=1500)
 
     def _sync_translate_button_state(self) -> None:
@@ -959,6 +963,11 @@ class OverlayWindow(QWidget):
             if self._translation_runner is not None
             else "unknown"
         )
+        status_notice = (
+            self._translation_runner.pop_status_notice(generation)
+            if self._translation_runner is not None
+            else ""
+        )
         resolved: DetectedLanguage = "fr-CA" if target_lang == "fr-CA" else "en-CA"
         is_cached = provider_name == "cache"
         self._controller.apply_translated_text(
@@ -969,6 +978,8 @@ class OverlayWindow(QWidget):
         )
         if is_cached:
             self._controller.set_status_notice("Cached translation")
+        elif status_notice:
+            self._controller.set_status_notice(status_notice)
         self._settings.language_mode = self._controller.snapshot().language_mode.value
         self.save_settings()
 
@@ -977,7 +988,7 @@ class OverlayWindow(QWidget):
             return
         self._active_translation_gen = None
         notice = error_msg.strip() or "Translation offline"
-        if len(notice) > 44:
+        if len(notice) > 56:
             notice = "Translation offline"
         self._controller.set_status_notice(notice)
 

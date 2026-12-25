@@ -33,6 +33,7 @@ class _TranslationThread(QThread):
         self.result_text = ""
         self.error_msg = ""
         self.provider_name = ""
+        self.status_notice = ""
         self.succeeded = False
 
     def run(self) -> None:
@@ -48,6 +49,9 @@ class _TranslationThread(QThread):
                     "last_provider_name",
                     getattr(self._translator, "provider_name", "unknown"),
                 )
+            )
+            self.status_notice = str(
+                getattr(self._translator, "last_status_notice", "")
             )
             self.succeeded = True
         except Exception as exc:  # noqa: BLE001
@@ -73,6 +77,7 @@ class TranslationRunner(QObject):
         self._generation = 0
         self._active_threads: set[_TranslationThread] = set()
         self._provider_by_gen: dict[int, str] = {}
+        self._notice_by_gen: dict[int, str] = {}
 
     @property
     def current_generation(self) -> int:
@@ -83,6 +88,11 @@ class TranslationRunner(QObject):
         """Consume and return the provider identifier for a finished generation."""
         with self._lock:
             return self._provider_by_gen.pop(generation, default)
+
+    def pop_status_notice(self, generation: int) -> str:
+        """Consume and return any optional status notice for a finished generation."""
+        with self._lock:
+            return self._notice_by_gen.pop(generation, "")
 
     def cancel(self, *, wait_ms: int = 0) -> int:
         """Invalidate in-flight translation workers and optionally wait for thread exit."""
@@ -138,6 +148,8 @@ class TranslationRunner(QObject):
         if succeeded:
             with self._lock:
                 self._provider_by_gen[gen] = worker.provider_name or "unknown"
+                if worker.status_notice:
+                    self._notice_by_gen[gen] = worker.status_notice
             self.finished.emit(gen, result_text, target_lang)
         else:
             self.failed.emit(gen, error_msg or "Translation offline")

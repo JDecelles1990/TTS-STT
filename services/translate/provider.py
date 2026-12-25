@@ -24,12 +24,21 @@ from services.credentials import (
     CredentialStore,
 )
 from services.translate.base import MockTranslatorProvider, TranslatorProvider
+from services.translate.ollama_provider import (
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL,
+    OllamaConnectionError,
+    OllamaTimeoutError,
+    OllamaTranslationError,
+    OllamaTranslatorProvider,
+)
 
 __all__ = [
     "AzureTranslatorProvider",
     "DeepTranslatorProvider",
     "GoogleCloudTranslatorProvider",
     "MockTranslatorProvider",
+    "OllamaTranslatorProvider",
     "TranslationManager",
     "TranslatorProvider",
     "is_untranslated_echo",
@@ -470,7 +479,7 @@ class GoogleCloudTranslatorProvider(TranslatorProvider):
 
 
 class TranslationManager(TranslatorProvider):
-    """Routes translation requests across google_free, azure, google_cloud, or disabled."""
+    """Routes translation requests across google_free, ollama, azure, google_cloud, or disabled."""
 
     def __init__(
         self,
@@ -478,7 +487,11 @@ class TranslationManager(TranslatorProvider):
         *,
         provider_id: str = "google_free",
         azure_region: str = "canadacentral",
+        ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL,
+        ollama_model: str = DEFAULT_OLLAMA_MODEL,
+        ollama_allow_cloud_fallback: bool = False,
         google_free_provider: TranslatorProvider | None = None,
+        ollama_provider: TranslatorProvider | None = None,
         azure_urlopen: Callable[..., Any] | None = None,
         google_cloud_urlopen: Callable[..., Any] | None = None,
         history_store: Any | None = None,
@@ -487,11 +500,19 @@ class TranslationManager(TranslatorProvider):
         self._lock = threading.Lock()
         self._provider_id = provider_id
         self._azure_region = azure_region.strip() or "canadacentral"
+        self._ollama_base_url = (
+            ollama_base_url.strip().rstrip("/") or DEFAULT_OLLAMA_BASE_URL
+        )
+        self._ollama_model = ollama_model.strip() or DEFAULT_OLLAMA_MODEL
+        self._ollama_allow_cloud_fallback = bool(ollama_allow_cloud_fallback)
         self._google_free = google_free_provider or DeepTranslatorProvider()
+        self._injected_ollama_provider = ollama_provider
+        self._ollama_instance: OllamaTranslatorProvider | None = None
         self._azure_urlopen = azure_urlopen
         self._google_cloud_urlopen = google_cloud_urlopen
         self._history_store = history_store
         self._last_provider_name: str = provider_id
+        self._last_status_notice: str = ""
 
     @property
     def provider_id(self) -> str:
@@ -505,15 +526,79 @@ class TranslationManager(TranslatorProvider):
             return self._last_provider_name
 
     @property
+    def last_status_notice(self) -> str:
+        """Return an optional status notice from the most recent translation (e.g. fallback)."""
+        with self._lock:
+            return self._last_status_notice
+
+    @property
     def azure_region(self) -> str:
         with self._lock:
             return self._azure_region
 
-    def configure(self, provider_id: str, azure_region: str = "canadacentral") -> None:
-        """Update active provider ID and Azure region live."""
+    @property
+    def ollama_base_url(self) -> str:
+        with self._lock:
+            return self._ollama_base_url
+
+    @property
+    def ollama_model(self) -> str:
+        with self._lock:
+            return self._ollama_model
+
+    @property
+    def ollama_allow_cloud_fallback(self) -> bool:
+        with self._lock:
+            return self._ollama_allow_cloud_fallback
+
+    def configure(
+        self,
+        provider_id: str,
+        azure_region: str = "canadacentral",
+        *,
+        ollama_base_url: str | None = None,
+        ollama_model: str | None = None,
+        ollama_allow_cloud_fallback: bool | None = None,
+    ) -> None:
+        """Update active provider ID, Azure region, and Ollama options live."""
+        stale_ollama: OllamaTranslatorProvider | None = None
         with self._lock:
             self._provider_id = provider_id
             self._azure_region = azure_region.strip() or "canadacentral"
+            new_url = (
+                ollama_base_url.strip().rstrip("/") or DEFAULT_OLLAMA_BASE_URL
+                if ollama_base_url is not None
+                else self._ollama_base_url
+            )
+            new_model = (
+                ollama_model.strip() or DEFAULT_OLLAMA_MODEL
+                if ollama_model is not None
+                else self._ollama_model
+            )
+            if new_url != self._ollama_base_url or new_model != self._ollama_model:
+                stale_ollama = self._ollama_instance
+                self._ollama_instance = None
+            self._ollama_base_url = new_url
+            self._ollama_model = new_model
+            if ollama_allow_cloud_fallback is not None:
+                self._ollama_allow_cloud_fallback = bool(ollama_allow_cloud_fallback)
+        if stale_ollama is not None:
+            stale_ollama.close()
+
+    def _get_ollama_provider(self, base_url: str, model: str) -> TranslatorProvider:
+        with self._lock:
+            if self._injected_ollama_provider is not None:
+                return self._injected_ollama_provider
+            if (
+                self._ollama_instance is None
+                or self._ollama_instance.base_url != base_url
+                or self._ollama_instance.model != model
+            ):
+                self._ollama_instance = OllamaTranslatorProvider(
+                    base_url=base_url,
+                    model=model,
+                )
+            return self._ollama_instance
 
     def translate(
         self,
@@ -529,6 +614,10 @@ class TranslationManager(TranslatorProvider):
         with self._lock:
             provider_id = self._provider_id
             azure_region = self._azure_region
+            ollama_base_url = self._ollama_base_url
+            ollama_model = self._ollama_model
+            ollama_allow_cloud_fallback = self._ollama_allow_cloud_fallback
+            self._last_status_notice = ""
 
         if provider_id == "disabled":
             raise RuntimeError("Translation disabled")
@@ -543,7 +632,60 @@ class TranslationManager(TranslatorProvider):
                 cached_text, cached_provider = cached
                 with self._lock:
                     self._last_provider_name = cached_provider
+                    self._last_status_notice = ""
                 return cached_text
+
+        if provider_id == "ollama":
+            ollama_provider = self._get_ollama_provider(ollama_base_url, ollama_model)
+            try:
+                result = ollama_provider.translate(text, source_lang, target_lang)
+            except Exception as exc:  # noqa: BLE001
+                if not ollama_allow_cloud_fallback:
+                    if isinstance(exc, OllamaTranslationError):
+                        raise
+                    if isinstance(
+                        exc, (ConnectionError, requests.exceptions.ConnectionError)
+                    ):
+                        raise OllamaConnectionError(
+                            "Ollama offline — local translation skipped"
+                        ) from exc
+                    if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)):
+                        raise OllamaTimeoutError(
+                            "Ollama timeout — local translation skipped"
+                        ) from exc
+                    raise OllamaTranslationError(
+                        "Ollama offline — local translation skipped"
+                    ) from exc
+
+                logger.warning(
+                    "Ollama translation failed (%s); falling back to cloud/free provider",
+                    exc,
+                )
+                result = self._google_free.translate(text, source_lang, target_lang)
+                actual = (
+                    getattr(self._google_free, "last_provider_name", None)
+                    or getattr(self._google_free, "provider_name", "google_free")
+                )
+                if actual == "google_free":
+                    notice = "Fallback: Google Free"
+                elif actual == "mymemory":
+                    notice = "Fallback: MyMemory"
+                else:
+                    notice = f"Fallback: {actual}"
+                with self._lock:
+                    self._last_provider_name = str(actual)
+                    self._last_status_notice = notice
+                return result
+
+            provider_label = str(
+                getattr(ollama_provider, "provider_name", "") or ""
+            ).strip()
+            if not provider_label or provider_label == "unknown":
+                provider_label = f"ollama:{ollama_model}"
+            with self._lock:
+                self._last_provider_name = provider_label
+                self._last_status_notice = ""
+            return result
 
         if provider_id == "azure":
             api_key = self._credential_store.get_key(AZURE_TRANSLATOR_KEY)
